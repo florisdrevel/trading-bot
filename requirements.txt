@@ -1,6 +1,6 @@
 ccxt==4.3.89
 pandas==2.2.2
-pandas_ta==0.3.14b
+pandas_ta==0.3.14b0
 requests==2.32.3
 python-dotenv==1.0.1
 numpy==1.26.4
