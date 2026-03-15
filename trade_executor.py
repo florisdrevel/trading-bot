@@ -50,7 +50,7 @@ MARGIN_MODE        = "isolated"       # isolated per trade — safest
 
 # Risk config — mirrors the scanner bot
 RISK_PCT           = 0.01             # 1% account per base signal
-MAX_OPEN_POSITIONS = 1                # start with 1, increase when confident
+MAX_OPEN_POSITIONS = 2                # 2 concurrent positions, each properly risk-sized
 DAILY_LOSS_LIMIT   = 0.05             # 5% daily loss → halt
 MAX_LEVERAGE       = 20
 
@@ -382,7 +382,7 @@ class TradeExecutor:
     def __init__(self):
         self.client       = BitgetClient()
         self.tracker      = DailyTracker()
-        self.active_trade: Optional[ActiveTrade] = None
+        self.active_trades: dict[str, ActiveTrade] = {}  # symbol -> ActiveTrade
         self._lock        = threading.Lock()
         self._monitor_thread = None
         self._running     = False
@@ -409,7 +409,7 @@ class TradeExecutor:
         tg(
             f"🤖 <b>Trade Executor Online</b>\n\n"
             f"💼 <b>Wallet: {_bal_str}</b>\n\n"
-            f"Max positions: {MAX_OPEN_POSITIONS}\n"
+            f"Max positions: {MAX_OPEN_POSITIONS} concurrent\n"
             f"Risk per trade: {RISK_PCT*100:.0f}%\n"
             f"Daily stop loss: {DAILY_LOSS_LIMIT*100:.0f}%\n\n"
             f"✅ Connected to Bitget Futures\n"
@@ -428,10 +428,13 @@ class TradeExecutor:
         Returns True if trade was opened, False if skipped.
         """
         with self._lock:
-            # Guard 1: already have a position
-            if self.active_trade is not None:
-                print(f"  [EX] Skipping {sig.symbol} — position already open: "
-                      f"{self.active_trade.symbol}")
+            # Guard 1: check concurrent position limit
+            if len(self.active_trades) >= MAX_OPEN_POSITIONS:
+                print(f"  [EX] Skipping {sig.symbol} — max positions reached ({MAX_OPEN_POSITIONS})")
+                return False
+            # Don't open same symbol twice
+            if any(t.symbol == sig.symbol for t in self.active_trades.values()):
+                print(f"  [EX] Skipping {sig.symbol} — already have position")
                 return False
 
             # Guard 2: daily loss
@@ -547,7 +550,7 @@ class TradeExecutor:
             )
 
             with self._lock:
-                self.active_trade = trade
+                self.active_trades[symbol] = trade
 
             # Telegram: trade opened
             notional_usd = qty * actual_price
@@ -566,9 +569,9 @@ class TradeExecutor:
         while self._running:
             try:
                 with self._lock:
-                    trade = self.active_trade
+                    trades = list(self.active_trades.values())
 
-                if trade:
+                for trade in trades:
                     self._check_position(trade)
 
             except Exception as e:
@@ -670,7 +673,7 @@ class TradeExecutor:
         tg(self._fmt_close(trade, equity_now, total_pnl))
 
         with self._lock:
-            self.active_trade = None
+            self.active_trades.pop(trade.symbol, None)
 
     def _handle_timeout(self, trade: ActiveTrade):
         """48h timeout — close everything."""
@@ -685,13 +688,14 @@ class TradeExecutor:
     def _handle_emergency_close(self, reason: str):
         """Emergency: close position and cancel all orders."""
         with self._lock:
-            trade = self.active_trade
-        if not trade:
+            trades = list(self.active_trades.values())
+        if not trades:
             return
-        self.client.cancel_tpsl_orders(trade.symbol)
-        time.sleep(0.5)
-        self.client.close_position(trade.symbol, trade.hold_side)
-        tg(f"🚨 <b>EMERGENCY CLOSE</b>\n{trade.symbol}\nReason: {reason}")
+        for trade in trades:
+            self.client.cancel_tpsl_orders(trade.symbol)
+            time.sleep(0.5)
+            self.client.close_position(trade.symbol, trade.hold_side)
+            tg(f"🚨 <b>EMERGENCY CLOSE</b>\n{trade.symbol}\nReason: {reason}")
 
     # ── Crash recovery ─────────────────────────────────────────
     def _recover_open_positions(self):
@@ -733,7 +737,7 @@ class TradeExecutor:
                     entry_equity = self.client.get_total_equity(),
                 )
                 with self._lock:
-                    self.active_trade = trade
+                    self.active_trades[trade.symbol] = trade
 
         except Exception as e:
             print(f"  [RECOVERY] Error: {e}")
