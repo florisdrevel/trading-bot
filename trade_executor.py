@@ -92,287 +92,156 @@ def tg(msg: str, silent: bool = False):
 # ══════════════════════════════════════════════════════
 class BitgetClient:
     """
-    Direct Bitget V2 REST client.
-    Handles signing, retries, and error parsing.
+    Bitget futures client using ccxt — handles authentication correctly.
+    ccxt is battle-tested against Bitget API and handles all signing.
     """
 
     def __init__(self):
-        self.key        = BITGET_API_KEY
-        self.secret     = BITGET_SECRET_KEY
-        self.passphrase = BITGET_PASSPHRASE
-        self.session    = requests.Session()
+        import ccxt
+        self.exchange = ccxt.bitget({
+            "apiKey":   BITGET_API_KEY,
+            "secret":   BITGET_SECRET_KEY,
+            "password": BITGET_PASSPHRASE,
+            "options":  {"defaultType": "swap"},
+        })
 
-    def _sign(self, ts: str, method: str, path: str, body: str = "") -> str:
-        msg = ts + method.upper() + path + body
-        sig = hmac.new(self.secret.encode(), msg.encode(),
-                       hashlib.sha256).digest()
-        return base64.b64encode(sig).decode()
-
-    def _headers(self, method: str, path: str, body: str = "") -> dict:
-        ts = str(int(time.time() * 1000))
-        return {
-            "ACCESS-KEY":        self.key,
-            "ACCESS-SIGN":       self._sign(ts, method, path, body),
-            "ACCESS-PASSPHRASE": self.passphrase,
-            "ACCESS-TIMESTAMP":  ts,
-            "Content-Type":      "application/json",
-            "locale":            "en-US",
-        }
-
-    def _request(self, method: str, endpoint: str,
-                 params: dict = None, body: dict = None) -> dict:
-        path = endpoint
-        if params:
-            qs   = "&".join(f"{k}={v}" for k, v in params.items())
-            path = f"{endpoint}?{qs}"
-
-        body_str = json.dumps(body) if body else ""
-        headers  = self._headers(method, path, body_str)
-        url      = BITGET_BASE + path
-
-        for attempt in range(MAX_RETRIES):
-            try:
-                if method == "GET":
-                    r = self.session.get(url, headers=headers, timeout=15)
-                else:
-                    r = self.session.post(url, headers=headers,
-                                          data=body_str, timeout=15)
-                data = r.json()
-                if data.get("code") == "00000":
-                    return data.get("data", {})
-                # Retryable errors: rate limit, server error
-                code = data.get("code", "")
-                if code in ("429", "50001", "50002") and attempt < MAX_RETRIES - 1:
-                    time.sleep(2 ** attempt)
-                    continue
-                raise Exception(f"Bitget error {code}: {data.get('msg')}")
-            except requests.RequestException as e:
-                if attempt < MAX_RETRIES - 1:
-                    time.sleep(2 ** attempt)
-                    continue
-                raise Exception(f"Network error: {e}")
-        raise Exception("Max retries exceeded")
-
-    # ── Account ────────────────────────────────────────────────
     def get_balance(self) -> float:
-        """Returns available USDT balance in futures account."""
-        data = self._request("GET", "/api/v2/mix/account/account",
-                             params={"productType": PRODUCT_TYPE,
-                                     "marginCoin":  MARGIN_COIN})
-        return float(data.get("available", 0))
+        bal = self.exchange.fetch_balance({"type": "swap"})
+        return float(bal.get("USDT", {}).get("free", 0))
 
     def get_total_equity(self) -> float:
-        """Returns total equity (including unrealised PnL)."""
-        data = self._request("GET", "/api/v2/mix/account/account",
-                             params={"productType": PRODUCT_TYPE,
-                                     "marginCoin":  MARGIN_COIN})
-        return float(data.get("usdtEquity", 0))
+        bal = self.exchange.fetch_balance({"type": "swap"})
+        return float(bal.get("USDT", {}).get("total", 0))
 
-    # ── Positions ──────────────────────────────────────────────
     def get_positions(self, symbol: str = None) -> list:
-        """Returns all open positions, optionally filtered by symbol."""
-        params = {"productType": PRODUCT_TYPE, "marginCoin": MARGIN_COIN}
-        if symbol:
-            params["symbol"] = _bg_symbol(symbol)
-        data = self._request("GET", "/api/v2/mix/position/all-position",
-                             params=params)
-        if not data:
-            return []
-        return [p for p in (data if isinstance(data, list) else [])
-                if float(p.get("total", 0)) > 0]
+        sym = f"{symbol.split('/')[0]}/USDT:USDT" if symbol else None
+        positions = self.exchange.fetch_positions([sym] if sym else None)
+        return [p for p in positions
+                if p.get("contracts", 0) and float(p["contracts"]) > 0]
 
     def get_position(self, symbol: str) -> Optional[dict]:
-        """Returns open position for a specific symbol, or None."""
         positions = self.get_positions(symbol)
         return positions[0] if positions else None
 
-    # ── Symbol info ────────────────────────────────────────────
     def get_symbol_info(self, symbol: str) -> dict:
-        """Returns precision info for a symbol."""
-        data = self._request("GET", "/api/v2/mix/market/contracts",
-                             params={"productType": PRODUCT_TYPE,
-                                     "symbol": _bg_symbol(symbol)})
-        contracts = data if isinstance(data, list) else [data]
-        for c in contracts:
-            if c.get("symbol", "").upper() == _bg_symbol(symbol).upper():
-                return c
-        return {}
+        try:
+            markets = self.exchange.load_markets()
+            key = f"{symbol.split('/')[0]}/USDT:USDT"
+            return markets.get(key, {})
+        except Exception:
+            return {}
 
     def get_price(self, symbol: str) -> float:
-        """Returns current mark price."""
-        data = self._request("GET", "/api/v2/mix/market/symbol-price",
-                             params={"productType": PRODUCT_TYPE,
-                                     "symbol": _bg_symbol(symbol)})
-        prices = data if isinstance(data, list) else [data]
-        for p in prices:
-            if p.get("symbol", "").upper() == _bg_symbol(symbol).upper():
-                return float(p.get("markPrice", 0))
-        return 0.0
+        try:
+            sym = f"{symbol.split('/')[0]}/USDT:USDT"
+            ticker = self.exchange.fetch_ticker(sym)
+            return float(ticker.get("last", 0))
+        except Exception:
+            return 0.0
 
-    # ── Leverage & margin ──────────────────────────────────────
     def set_leverage(self, symbol: str, leverage: int,
                      hold_side: str = "long") -> bool:
         try:
-            self._request("POST", "/api/v2/mix/account/set-leverage",
-                          body={"symbol":      _bg_symbol(symbol),
-                                "productType": PRODUCT_TYPE,
-                                "marginCoin":  MARGIN_COIN,
-                                "leverage":    str(leverage),
-                                "holdSide":    hold_side})
+            sym = f"{symbol.split('/')[0]}/USDT:USDT"
+            self.exchange.set_leverage(leverage, sym,
+                                       {"marginMode": "isolated"})
             return True
         except Exception as e:
-            print(f"  set_leverage error: {e}")
-            return False
+            print(f"  set_leverage: {e}"); return False
 
     def set_margin_mode(self, symbol: str) -> bool:
         try:
-            self._request("POST", "/api/v2/mix/account/set-margin-mode",
-                          body={"symbol":      _bg_symbol(symbol),
-                                "productType": PRODUCT_TYPE,
-                                "marginCoin":  MARGIN_COIN,
-                                "marginMode":  MARGIN_MODE})
+            sym = f"{symbol.split('/')[0]}/USDT:USDT"
+            self.exchange.set_margin_mode("isolated", sym)
             return True
         except Exception as e:
-            print(f"  set_margin_mode error: {e}")
-            return False
+            print(f"  set_margin_mode: {e}"); return False
 
-    # ── Orders ─────────────────────────────────────────────────
     def place_market_order(self, symbol: str, side: str,
                            size: float, reduce_only: bool = False,
                            client_oid: str = None) -> dict:
-        """
-        side: 'buy' or 'sell'
-        size: quantity in base coin (e.g. 0.5 for 0.5 SOL)
-        """
-        body = {
-            "symbol":      _bg_symbol(symbol),
-            "productType": PRODUCT_TYPE,
-            "marginMode":  MARGIN_MODE,
-            "marginCoin":  MARGIN_COIN,
-            "size":        _fmt_size(size),
-            "side":        side,
-            "tradeSide":   "close" if reduce_only else "open",
-            "orderType":   "market",
-            "force":       "ioc",
-        }
+        sym    = f"{symbol.split('/')[0]}/USDT:USDT"
+        params = {"reduceOnly": reduce_only}
         if client_oid:
-            body["clientOid"] = client_oid
-        return self._request("POST", "/api/v2/mix/order/place-order", body=body)
+            params["clientOid"] = client_oid
+        order = self.exchange.create_market_order(sym, side, size,
+                                                   params=params)
+        return {"orderId": order.get("id", "")}
 
-    def place_limit_order(self, symbol: str, side: str, size: float,
-                          price: float, reduce_only: bool = False,
-                          client_oid: str = None) -> dict:
-        body = {
-            "symbol":      _bg_symbol(symbol),
-            "productType": PRODUCT_TYPE,
-            "marginMode":  MARGIN_MODE,
-            "marginCoin":  MARGIN_COIN,
-            "size":        _fmt_size(size),
-            "price":       _fmt_price(price),
-            "side":        side,
-            "tradeSide":   "close" if reduce_only else "open",
-            "orderType":   "limit",
-            "force":       "gtc",
-        }
-        if client_oid:
-            body["clientOid"] = client_oid
-        return self._request("POST", "/api/v2/mix/order/place-order", body=body)
-
-    def place_sl_order(self, symbol: str, side: str, size: float,
+    def place_sl_order(self, symbol: str, size: float,
                        trigger_price: float, hold_side: str,
                        client_oid: str = None) -> dict:
-        """Stop-loss: fires at trigger_price, executes at market."""
-        body = {
-            "symbol":       _bg_symbol(symbol),
-            "productType":  PRODUCT_TYPE,
-            "marginCoin":   MARGIN_COIN,
-            "planType":     "loss_plan",
-            "triggerPrice": _fmt_price(trigger_price),
-            "triggerType":  "mark_price",
-            "executePrice": "0",              # market execution
-            "holdSide":     hold_side,
-            "size":         _fmt_size(size),
+        sym    = f"{symbol.split('/')[0]}/USDT:USDT"
+        side   = "sell" if hold_side == "long" else "buy"
+        params = {
+            "stopLossPrice": trigger_price,
+            "reduceOnly":    True,
         }
         if client_oid:
-            body["clientOid"] = client_oid
-        return self._request("POST",
-                             "/api/v2/mix/order/place-tpsl-order", body=body)
+            params["clientOid"] = client_oid
+        order = self.exchange.create_order(sym, "market", side, size,
+                                            params=params)
+        return {"orderId": order.get("id", "")}
 
     def place_tp_order(self, symbol: str, size: float,
                        trigger_price: float, hold_side: str,
                        client_oid: str = None) -> dict:
-        """Take-profit: fires at trigger_price, executes at market."""
-        body = {
-            "symbol":       _bg_symbol(symbol),
-            "productType":  PRODUCT_TYPE,
-            "marginCoin":   MARGIN_COIN,
-            "planType":     "profit_plan",
-            "triggerPrice": _fmt_price(trigger_price),
-            "triggerType":  "mark_price",
-            "executePrice": "0",
-            "holdSide":     hold_side,
-            "size":         _fmt_size(size),
+        sym    = f"{symbol.split('/')[0]}/USDT:USDT"
+        side   = "sell" if hold_side == "long" else "buy"
+        params = {
+            "takeProfitPrice": trigger_price,
+            "reduceOnly":      True,
         }
         if client_oid:
-            body["clientOid"] = client_oid
-        return self._request("POST",
-                             "/api/v2/mix/order/place-tpsl-order", body=body)
+            params["clientOid"] = client_oid
+        order = self.exchange.create_order(sym, "market", side, size,
+                                            params=params)
+        return {"orderId": order.get("id", "")}
 
     def modify_sl_order(self, order_id: str, symbol: str,
                         new_trigger: float) -> bool:
-        """Move SL to break-even or new level."""
         try:
-            self._request("POST",
-                          "/api/v2/mix/order/modify-tpsl-order",
-                          body={"orderId":      order_id,
-                                "symbol":       _bg_symbol(symbol),
-                                "productType":  PRODUCT_TYPE,
-                                "marginCoin":   MARGIN_COIN,
-                                "triggerPrice": _fmt_price(new_trigger),
-                                "triggerType":  "mark_price",
-                                "executePrice": "0"})
+            sym = f"{symbol.split('/')[0]}/USDT:USDT"
+            self.exchange.edit_order(order_id, sym, "market", None, None,
+                                     params={"stopLossPrice": new_trigger})
             return True
         except Exception as e:
-            print(f"  modify_sl error: {e}")
-            return False
+            print(f"  modify_sl: {e}"); return False
 
     def cancel_tpsl_orders(self, symbol: str) -> bool:
-        """Cancel all TP/SL plan orders for a symbol."""
         try:
-            self._request("POST",
-                          "/api/v2/mix/order/cancel-plan-order",
-                          body={"symbol":      _bg_symbol(symbol),
-                                "productType": PRODUCT_TYPE,
-                                "marginCoin":  MARGIN_COIN})
+            sym    = f"{symbol.split('/')[0]}/USDT:USDT"
+            orders = self.exchange.fetch_open_orders(sym,
+                                                      params={"stop": True})
+            for o in orders:
+                self.exchange.cancel_order(o["id"], sym)
             return True
         except Exception as e:
-            print(f"  cancel_tpsl error: {e}")
-            return False
+            print(f"  cancel_tpsl: {e}"); return False
 
     def close_position(self, symbol: str, hold_side: str) -> bool:
-        """Market close entire position."""
         try:
-            self._request("POST",
-                          "/api/v2/mix/order/close-positions",
-                          body={"symbol":      _bg_symbol(symbol),
-                                "productType": PRODUCT_TYPE,
-                                "holdSide":    hold_side})
+            sym  = f"{symbol.split('/')[0]}/USDT:USDT"
+            side = "sell" if hold_side == "long" else "buy"
+            pos  = self.get_position(symbol)
+            if pos:
+                size = float(pos.get("contracts", 0))
+                self.exchange.create_market_order(
+                    sym, side, size, params={"reduceOnly": True})
             return True
         except Exception as e:
-            print(f"  close_position error: {e}")
-            return False
+            print(f"  close_position: {e}"); return False
 
     def get_order_fills(self, symbol: str, order_id: str) -> list:
-        """Get fill details for an order."""
         try:
-            data = self._request("GET",
-                                 "/api/v2/mix/order/fill-history",
-                                 params={"symbol":      _bg_symbol(symbol),
-                                         "productType": PRODUCT_TYPE,
-                                         "orderId":     order_id})
-            return data.get("fillList", []) if isinstance(data, dict) else []
+            sym   = f"{symbol.split('/')[0]}/USDT:USDT"
+            order = self.exchange.fetch_order(order_id, sym)
+            price = order.get("average") or order.get("price")
+            if price:
+                return [{"price": price}]
         except Exception:
-            return []
+            pass
+        return []
 
 
 # ══════════════════════════════════════════════════════
@@ -1082,6 +951,8 @@ if __name__ == "__main__":
     if not BITGET_API_KEY:
         print("No API key — set BITGET_API_KEY in .env")
     else:
+        print(f"  API Key:    {BITGET_API_KEY[:8]}...{BITGET_API_KEY[-4:]}")
+        print(f"  Passphrase: {'*' * len(BITGET_PASSPHRASE)}")
         try:
             bal = client.get_balance()
             eq  = client.get_total_equity()
@@ -1089,11 +960,6 @@ if __name__ == "__main__":
             print(f"  Balance:  ${bal:,.4f} USDT (available)")
             print(f"  Equity:   ${eq:,.4f} USDT (total)")
             print(f"  Open positions: {len(pos)}")
-            if pos:
-                for p in pos:
-                    print(f"    {p.get('symbol')} {p.get('holdSide')} "
-                          f"size={p.get('total')} "
-                          f"unrealPnl={p.get('unrealizedPL', 0)}")
             print("\n  Connection OK ✅")
         except Exception as e:
             print(f"  Connection FAILED: {e}")
