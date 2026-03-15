@@ -528,6 +528,7 @@ class TradeExecutor:
         # Crash recovery: check for existing open positions
         self._recover_open_positions()
 
+        deposit_monitor.start()
         tg("🤖 <b>Trade Executor Online</b>\n"
            f"Max positions: {MAX_OPEN_POSITIONS} · "
            f"Risk: {RISK_PCT*100:.0f}%/trade · "
@@ -536,6 +537,7 @@ class TradeExecutor:
 
     def stop(self):
         self._running = False
+        deposit_monitor.stop()
 
     # ── Signal intake ──────────────────────────────────────────
     def on_signal(self, sig) -> bool:
@@ -982,7 +984,92 @@ def _calc_leverage(score: float, atr_pct: float) -> int:
 # ══════════════════════════════════════════════════════
 #  SINGLETON — import this in crypto_scanner_bot.py
 # ══════════════════════════════════════════════════════
-executor = TradeExecutor()
+
+
+# ══════════════════════════════════════════════════════
+#  DEPOSIT MONITOR
+#  Polls Bitget balance every 60s.
+#  Sends Telegram the moment new funds land.
+# ══════════════════════════════════════════════════════
+
+class DepositMonitor:
+    """
+    Watches the Bitget futures wallet.
+    If available balance jumps by >$1 (not from a trade close),
+    it's a deposit — send Telegram notification immediately.
+    """
+
+    def __init__(self, client: BitgetClient):
+        self.client       = client
+        self.last_equity  = 0.0
+        self.last_balance = 0.0
+        self._running     = False
+        self._thread      = None
+        self._lock        = threading.Lock()
+
+    def start(self):
+        self._running = True
+        try:
+            self.last_equity  = self.client.get_total_equity()
+            self.last_balance = self.client.get_balance()
+            print(f"  [DEPOSIT MON] Started — current equity: "
+                  f"${self.last_equity:,.2f}")
+        except Exception as e:
+            print(f"  [DEPOSIT MON] Init error: {e}")
+        self._thread = threading.Thread(
+            target=self._loop, daemon=True, name="DepositMonitor")
+        self._thread.start()
+
+    def stop(self):
+        self._running = False
+
+    def _loop(self):
+        while self._running:
+            try:
+                self._check()
+            except Exception as e:
+                print(f"  [DEPOSIT MON] {e}")
+            time.sleep(60)
+
+    def _check(self):
+        equity  = self.client.get_total_equity()
+        balance = self.client.get_balance()
+        with self._lock:
+            prev_bal = self.last_balance
+            prev_eq  = self.last_equity
+
+        delta_bal = balance - prev_bal
+        delta_eq  = equity  - prev_eq
+
+        # A deposit increases BOTH available balance and equity
+        # simultaneously. A trade win only increases equity (unrealised)
+        # until closed. We require both to rise to avoid false alerts.
+        if delta_bal > 1.0 and delta_eq > 0.5:
+            print(f"  [DEPOSIT MON] Deposit detected: +${delta_bal:,.2f}")
+            tg(
+                f"\U0001f4b0 <b>DEPOSIT RECEIVED</b>\n\n"
+                f"Amount:    <b>+${delta_bal:,.2f} USDT</b>\n"
+                f"Available: ${balance:,.2f} USDT\n"
+                f"Total:     ${equity:,.2f} USDT\n\n"
+                f"\U0001f916 Bot is scanning for signals.\n"
+                f"<i>{_now()}</i>"
+            )
+        elif delta_bal < -1.0 and delta_eq < -0.5:
+            # Withdrawal detected
+            print(f"  [DEPOSIT MON] Withdrawal detected: ${delta_bal:,.2f}")
+            tg(
+                f"\u26a0\ufe0f <b>WITHDRAWAL DETECTED</b>\n\n"
+                f"Amount:    ${delta_bal:,.2f} USDT\n"
+                f"Remaining: ${balance:,.2f} USDT\n"
+                f"<i>{_now()}</i>"
+            )
+
+        with self._lock:
+            self.last_equity  = equity
+            self.last_balance = balance
+
+executor         = TradeExecutor()
+deposit_monitor   = DepositMonitor(BitgetClient())
 
 
 # ══════════════════════════════════════════════════════
