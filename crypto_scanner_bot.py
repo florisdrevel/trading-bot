@@ -1416,6 +1416,19 @@ class Scanner:
             f"Alert cooldown: {ALERT_COOLDOWN//3600}h per coin+direction"
         )
 
+        # Force universe load on startup with retries
+        print("Loading universe on startup...")
+        for attempt in range(5):
+            self._refresh_universe()
+            if self.universe:
+                print(f"  Universe loaded: {len(self.universe)} coins")
+                break
+            print(f"  Retry {attempt+1}/5 in 10s...")
+            time.sleep(10)
+
+        if not self.universe:
+            send_telegram("⚠️ Universe load failed — retrying every cycle")
+
         while True:
             try:
                 self.run_cycle()
