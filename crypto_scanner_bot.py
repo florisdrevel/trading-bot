@@ -287,7 +287,40 @@ guard = RiskGuard()
 # ──────────────────────────────────────────────
 #  EXCHANGE  (Binance public — no keys needed)
 # ──────────────────────────────────────────────
-exchange     = ccxt.binance({"enableRateLimit": True, "timeout": 30_000})
+exchange     = ccxt.binance({"enableRateLimit": True, "timeout": 30_000,
+                             "options": {"adjustForTimeDifference": True}})
+
+# ── Fallback ticker fetch via direct Binance REST (bypasses ccxt issues) ──
+def _fetch_tickers_direct() -> dict:
+    """
+    Fetch 24h tickers directly from Binance public REST API.
+    Falls back to this if ccxt fails on Railway.
+    """
+    try:
+        r = requests.get(
+            "https://api.binance.com/api/v3/ticker/24hr",
+            timeout=30
+        )
+        data = r.json()
+        tickers = {}
+        for t in data:
+            sym = t.get("symbol", "")
+            if not sym.endswith("USDT"):
+                continue
+            base = sym[:-4]
+            ccxt_sym = f"{base}/USDT"
+            tickers[ccxt_sym] = {
+                "symbol":       ccxt_sym,
+                "quoteVolume":  float(t.get("quoteVolume", 0)),
+                "percentage":   float(t.get("priceChangePercent", 0)),
+                "last":         float(t.get("lastPrice", 0)),
+                "count":        int(t.get("count", 0)),
+            }
+        print(f"  Direct fetch: {len(tickers)} tickers")
+        return tickers
+    except Exception as e:
+        print(f"  Direct fetch error: {e}")
+        return {}
 _ex_lock     = threading.Lock()   # ccxt is not thread-safe; serialize all calls
 
 def _ex_call(fn, *args, **kwargs):
@@ -313,24 +346,38 @@ def get_all_tickers() -> dict:
     global _ticker_cache, _ticker_cache_ts
     if time.time() - _ticker_cache_ts < _TICKER_TTL and _ticker_cache:
         return _ticker_cache
+    # Try ccxt first, fall back to direct REST if it fails
+    tickers = {}
     try:
         tickers = _ex_call(exchange.fetch_tickers)
+    except Exception as e:
+        print(f"  ccxt ticker error: {e} — trying direct REST")
+        tickers = _fetch_tickers_direct()
+    if tickers:
         _ticker_cache    = tickers
         _ticker_cache_ts = time.time()
-        return tickers
-    except Exception as e:
-        print(f"Ticker fetch error: {e}")
-        return _ticker_cache   # stale is fine
+    return _ticker_cache or tickers
 
 
-def load_top_symbols(n: int = TOP_N_COINS) -> list[tuple]:
+def load_top_symbols(n: int = TOP_N_COINS) -> list:
     """
-    Rank all USDT pairs by 24h volume. Returns list of (symbol, ticker_dict)
-    for the top-N, with stablecoins and leverage tokens removed.
+    Rank all USDT pairs by 24h volume.
+    Uses direct Binance REST as primary (more reliable on Railway),
+    falls back to ccxt.
     """
-    print(f"📡  Ranking top {n} symbols by 24h volume…")
-    _ex_call(exchange.load_markets)
-    tickers = get_all_tickers()
+    print(f"  Ranking top {n} symbols by 24h volume...")
+
+    # Try direct REST first (more reliable on Railway)
+    tickers = _fetch_tickers_direct()
+
+    # Fallback to ccxt if direct fails
+    if not tickers:
+        try:
+            _ex_call(exchange.load_markets)
+            tickers = _ex_call(exchange.fetch_tickers)
+        except Exception as e:
+            print(f"  ccxt fallback also failed: {e}")
+            return []
 
     rows = []
     for sym, t in tickers.items():
@@ -344,11 +391,11 @@ def load_top_symbols(n: int = TOP_N_COINS) -> list[tuple]:
         vol = t.get("quoteVolume") or 0
         if vol < MIN_VOLUME_USD:
             continue
-        rows.append((sym, t, vol))
+        rows.append((sym, vol, t))
 
-    rows.sort(key=lambda x: x[2], reverse=True)
-    result = [(r[0], r[1]) for r in rows[:n]]
-    print(f"✅  {len(result)} tradeable symbols selected.")
+    rows.sort(key=lambda x: x[1], reverse=True)
+    result = [(r[0], r[2]) for r in rows[:n]]
+    print(f"  Universe: {len(result)} symbols selected")
     return result
 
 
