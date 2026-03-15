@@ -287,40 +287,7 @@ guard = RiskGuard()
 # ──────────────────────────────────────────────
 #  EXCHANGE  (Binance public — no keys needed)
 # ──────────────────────────────────────────────
-exchange     = ccxt.binance({"enableRateLimit": True, "timeout": 30_000,
-                             "options": {"adjustForTimeDifference": True}})
-
-# ── Fallback ticker fetch via direct Binance REST (bypasses ccxt issues) ──
-def _fetch_tickers_direct() -> dict:
-    """
-    Fetch 24h tickers directly from Binance public REST API.
-    Falls back to this if ccxt fails on Railway.
-    """
-    try:
-        r = requests.get(
-            "https://api.binance.com/api/v3/ticker/24hr",
-            timeout=30
-        )
-        data = r.json()
-        tickers = {}
-        for t in data:
-            sym = t.get("symbol", "")
-            if not sym.endswith("USDT"):
-                continue
-            base = sym[:-4]
-            ccxt_sym = f"{base}/USDT"
-            tickers[ccxt_sym] = {
-                "symbol":       ccxt_sym,
-                "quoteVolume":  float(t.get("quoteVolume", 0)),
-                "percentage":   float(t.get("priceChangePercent", 0)),
-                "last":         float(t.get("lastPrice", 0)),
-                "count":        int(t.get("count", 0)),
-            }
-        print(f"  Direct fetch: {len(tickers)} tickers")
-        return tickers
-    except Exception as e:
-        print(f"  Direct fetch error: {e}")
-        return {}
+exchange     = ccxt.binance({"enableRateLimit": True, "timeout": 30_000})
 _ex_lock     = threading.Lock()   # ccxt is not thread-safe; serialize all calls
 
 def _ex_call(fn, *args, **kwargs):
@@ -346,39 +313,27 @@ def get_all_tickers() -> dict:
     global _ticker_cache, _ticker_cache_ts
     if time.time() - _ticker_cache_ts < _TICKER_TTL and _ticker_cache:
         return _ticker_cache
-    # Try ccxt first, fall back to direct REST if it fails
-    tickers = {}
     try:
         tickers = _ex_call(exchange.fetch_tickers)
-    except Exception as e:
-        print(f"  ccxt ticker error: {e} — trying direct REST")
-        tickers = _fetch_tickers_direct()
-    if tickers:
         _ticker_cache    = tickers
         _ticker_cache_ts = time.time()
-    return _ticker_cache or tickers
+        return tickers
+    except Exception as e:
+        print(f"Ticker fetch error: {e}")
+        return _ticker_cache
 
 
 def load_top_symbols(n: int = TOP_N_COINS) -> list:
     """
-    Rank all USDT pairs by 24h volume.
-    Uses direct Binance REST as primary (more reliable on Railway),
-    falls back to ccxt.
+    Rank all USDT pairs by 24h volume. Returns list of (symbol, ticker_dict)
+    for the top-N, with stablecoins and leverage tokens removed.
     """
     print(f"  Ranking top {n} symbols by 24h volume...")
-
-    # Try direct REST first (more reliable on Railway)
-    tickers = _fetch_tickers_direct()
-
-    # Fallback to ccxt if direct fails
-    if not tickers:
-        try:
-            _ex_call(exchange.load_markets)
-            tickers = _ex_call(exchange.fetch_tickers)
-        except Exception as e:
-            print(f"  ccxt fallback also failed: {e}")
-            return []
-
+    try:
+        _ex_call(exchange.load_markets)
+    except Exception as e:
+        print(f"  load_markets error: {e}")
+    tickers = get_all_tickers()
     rows = []
     for sym, t in tickers.items():
         if not sym.endswith("/USDT"):
@@ -392,39 +347,11 @@ def load_top_symbols(n: int = TOP_N_COINS) -> list:
         if vol < MIN_VOLUME_USD:
             continue
         rows.append((sym, vol, t))
-
     rows.sort(key=lambda x: x[1], reverse=True)
     result = [(r[0], r[2]) for r in rows[:n]]
     print(f"  Universe: {len(result)} symbols selected")
     return result
 
-
-def pre_filter(ticker: dict) -> tuple[bool, str]:
-    """
-    Fast pre-filter using ticker data only — NO candle fetch needed.
-    Returns (passes: bool, reason: str).
-    Eliminates ~60-80% of coins before expensive OHLCV + indicator work.
-    """
-    vol   = float(ticker.get("quoteVolume") or 0)
-    pct   = abs(float(ticker.get("percentage") or 0))
-    count = int(ticker.get("count") or 0)
-    price = float(ticker.get("last") or 0)
-
-    if vol < MIN_VOLUME_USD:
-        return False, f"vol ${vol/1e6:.1f}M < ${MIN_VOLUME_USD/1e6:.0f}M"
-    if pct < MIN_PRICE_CHANGE:
-        return False, f"24h move {pct:.1f}% < {MIN_PRICE_CHANGE}% threshold"
-    if pct > MAX_PRICE_CHANGE:
-        return False, f"24h move {pct:.1f}% > {MAX_PRICE_CHANGE}% (pump/dump)"
-    if count and count < MIN_TRADES:
-        return False, f"trade count {count} < {MIN_TRADES}"
-    if price <= 0:
-        return False, "zero price"
-    return True, "ok"
-
-
-# ── OHLCV fetch with per-symbol per-timeframe cache ──
-_ohlcv_cache: dict = {}   # key: (symbol, tf) → (DataFrame, timestamp)
 
 def fetch_ohlcv(symbol: str, tf: str, limit: int) -> Optional[pd.DataFrame]:
     ttl = HTF_CACHE_TTL.get(tf, 0)   # 1h has no cache (always fresh)
