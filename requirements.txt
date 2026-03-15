@@ -1,6 +1,6 @@
 ccxt==4.3.89
 pandas==2.2.2
-pandas_ta @ git+https://github.com/twopirllc/pandas-ta.git@bc3b292
+pandas_ta
 requests==2.32.3
 python-dotenv==1.0.1
 numpy==1.26.4
