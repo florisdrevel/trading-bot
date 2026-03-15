@@ -398,11 +398,24 @@ class TradeExecutor:
         self._recover_open_positions()
 
         deposit_monitor.start()
-        tg("🤖 <b>Trade Executor Online</b>\n"
-           f"Max positions: {MAX_OPEN_POSITIONS} · "
-           f"Risk: {RISK_PCT*100:.0f}%/trade · "
-           f"Daily stop: {DAILY_LOSS_LIMIT*100:.0f}%\n"
-           f"Connected to Bitget Futures ✅")
+        # Fetch live balance for startup message
+        try:
+            _bal = self.client.get_balance()
+            _eq  = self.client.get_total_equity()
+            _bal_str = f"${_eq:,.2f} USDT"
+        except Exception:
+            _bal_str = "unknown"
+
+        tg(
+            f"🤖 <b>Trade Executor Online</b>\n\n"
+            f"💼 <b>Wallet: {_bal_str}</b>\n\n"
+            f"Max positions: {MAX_OPEN_POSITIONS}\n"
+            f"Risk per trade: {RISK_PCT*100:.0f}%\n"
+            f"Daily stop loss: {DAILY_LOSS_LIMIT*100:.0f}%\n\n"
+            f"✅ Connected to Bitget Futures\n"
+            f"🔍 Scanner is running — waiting for signals\n"
+            f"<i>{_now()}</i>"
+        )
 
     def stop(self):
         self._running = False
