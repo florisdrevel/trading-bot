@@ -54,7 +54,7 @@ MAX_PRICE_CHANGE = 25.0       # Ignore pumped/rugged coins already >25%
 MIN_TRADES       = 1_000      # Min 24h trade count — real liquidity check
 
 # ── Signal quality gates ──
-MIN_SCORE        = 2.5        # Composite score threshold — works with MIN_CONFIRMATIONS gate in scorer
+MIN_SCORE        = 4.5        # Raised from 2.5 — kills noise, keeps quality signals
 MIN_RR           = 1.8        # Risk/reward minimum
 
 # ── HTF cache — 4h/1d data doesn't change fast, no need to re-fetch every cycle ──
@@ -904,6 +904,17 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     if confirms < MIN_CONFIRMATIONS:
         return None
 
+    # ── HTF Bias filter — only trade WITH the daily trend ────────
+    # BTC daily EMA50/EMA200 determines macro direction.
+    # Trading against the trend is the #1 cause of unnecessary losses.
+    htf_bias, bias_reason = get_htf_bias()
+    if htf_bias == "SHORT" and direction == "LONG":
+        return None   # don't long in a downtrend
+    if htf_bias == "LONG"  and direction == "SHORT":
+        return None   # don't short in an uptrend
+    if htf_bias != "NEUTRAL":
+        reasons.append(f"HTF {htf_bias} bias confirmed")
+
     # ── ATR-based levels ──
     atr = _f(r1.get("atr"))
     if atr <= 0:
@@ -1173,6 +1184,70 @@ def format_scan_summary(signals: list, scanned: int, passed: int, elapsed: float
         f"{scanned} coins  {passed} passed  "
         f"<b>{len(signals)} signals</b> ({longs}L/{shorts}S  {elite} elite)  {elapsed:.0f}s"
     )
+
+
+# ══════════════════════════════════════════════════════
+#  HTF BIAS — Daily trend filter (Craig's #1 edge)
+#  Only trade in the direction the market is trending
+# ══════════════════════════════════════════════════════
+
+_htf_bias_cache     = {"bias": "NEUTRAL", "ts": 0.0, "reason": ""}
+_HTF_BIAS_TTL       = 3600   # re-check every hour
+
+def get_htf_bias() -> tuple[str, str]:
+    """
+    Returns (bias, reason) where bias is LONG / SHORT / NEUTRAL.
+    
+    Uses BTC daily candles to determine macro trend:
+    - Price > EMA50(1d) AND EMA50 > EMA200(1d) → LONG bias
+    - Price < EMA50(1d) AND EMA50 < EMA200(1d) → SHORT bias
+    - Mixed                                     → NEUTRAL (trade both)
+    
+    Cached for 1 hour — only one BTC daily fetch per hour.
+    """
+    global _htf_bias_cache
+    if time.time() - _htf_bias_cache["ts"] < _HTF_BIAS_TTL:
+        return _htf_bias_cache["bias"], _htf_bias_cache["reason"]
+
+    try:
+        df = fetch_ohlcv("BTC/USDT", "1d", 220)
+        if df is None or len(df) < 200:
+            return "NEUTRAL", "insufficient BTC data"
+
+        df = enrich(df)
+        last  = df.iloc[-1]
+        price = float(last["Close"])
+        e50   = float(last.get("ema50",  0))
+        e200  = float(last.get("ema200", 0))
+
+        if e50 <= 0 or e200 <= 0:
+            return "NEUTRAL", "EMA not ready"
+
+        # Strong uptrend: price AND ema50 both above ema200
+        if price > e50 and e50 > e200:
+            bias   = "LONG"
+            reason = f"BTC: price>${_fmt_p(price)} > EMA50>${_fmt_p(e50)} > EMA200${_fmt_p(e200)}"
+        # Strong downtrend: price AND ema50 both below ema200
+        elif price < e50 and e50 < e200:
+            bias   = "SHORT"
+            reason = f"BTC: price${_fmt_p(price)} < EMA50${_fmt_p(e50)} < EMA200${_fmt_p(e200)}"
+        # Mixed — trade both directions
+        else:
+            bias   = "NEUTRAL"
+            reason = f"BTC mixed: price${_fmt_p(price)} E50${_fmt_p(e50)} E200${_fmt_p(e200)}"
+
+        _htf_bias_cache = {"bias": bias, "ts": time.time(), "reason": reason}
+        print(f"  [BIAS] {bias} — {reason}")
+        return bias, reason
+
+    except Exception as e:
+        print(f"  [BIAS] Error: {e}")
+        return "NEUTRAL", str(e)
+
+def _fmt_p(p: float) -> str:
+    if p >= 1000: return f"${p:,.0f}"
+    if p >= 1:    return f"${p:.2f}"
+    return f"${p:.4f}"
 
 
 class Scanner:
