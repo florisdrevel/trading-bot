@@ -29,6 +29,16 @@ from dotenv import load_dotenv, find_dotenv
 
 load_dotenv(find_dotenv(), override=True)
 
+# ── Trade Executor (Bitget) ───────────────────────────────────
+# Import the executor — if Bitget keys are set it executes trades,
+# if not it runs in signal-only mode (no change to existing behaviour)
+try:
+    from trade_executor import executor as _trade_executor
+    _EXECUTOR_AVAILABLE = True
+except ImportError:
+    _trade_executor     = None
+    _EXECUTOR_AVAILABLE = False
+
 # ──────────────────────────────────────────────
 #  ⚙️  CONFIGURATION
 # ──────────────────────────────────────────────
@@ -1371,6 +1381,16 @@ class Scanner:
                 continue
             send_telegram(format_signal_msg(sig, i, len(new_alerts)))
             self._mark(sig.symbol, sig.direction)
+            # Auto-execute on Bitget if credentials configured
+            if _EXECUTOR_AVAILABLE and _trade_executor is not None:
+                import os as _os
+                if _os.getenv("BITGET_API_KEY"):
+                    try:
+                        _executed = _trade_executor.on_signal(sig)
+                        if _executed:
+                            print(f"  [EX] Trade auto-executed: {sig.symbol}")
+                    except Exception as _ex:
+                        print(f"  [EX] Executor error: {_ex}")
             # Register as open trade (auto-expires after 48h via cleanup)
             guard.add_trade(sig.symbol, pos["risk_pct"], sig.direction)
             time.sleep(0.35)
