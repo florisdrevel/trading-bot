@@ -1407,13 +1407,26 @@ class Scanner:
 
     # ── main loop ────────────────────────────────
     def run(self):
+        # Get wallet balance for startup message if executor is live
+        _wallet_str = ""
+        if _EXECUTOR_AVAILABLE and _trade_executor is not None:
+            import os as _os3
+            if _os3.getenv("BITGET_API_KEY"):
+                try:
+                    _eq = _trade_executor.client.get_total_equity()
+                    _wallet_str = f"\n\n💼 <b>Wallet: ${_eq:,.2f} USDT</b>"
+                except Exception:
+                    _wallet_str = "\n\n💼 Wallet: connecting..."
+
         send_telegram(
-            f"🚀 <b>Crypto Scanner v4.0 LIVE</b>\n"
-            f"Universe: top {TOP_N_COINS} coins by 24h volume\n"
-            f"Threads: {WORKERS}  |  HTF cache: 4h={HTF_CACHE_TTL['4h']}s / 1d={HTF_CACHE_TTL['1d']}s\n"
-            f"Pre-filter: vol >${MIN_VOLUME_USD/1e6:.0f}M · move >{MIN_PRICE_CHANGE}% · trades >{MIN_TRADES}\n"
-            f"Signal gate: score ≥{MIN_SCORE}/10 · R/R ≥{MIN_RR}×\n"
-            f"Alert cooldown: {ALERT_COOLDOWN//3600}h per coin+direction"
+            f"🚀 <b>Volatility Harvester LIVE</b>"
+            f"{_wallet_str}\n\n"
+            f"📡 Universe: top {TOP_N_COINS} coins · ${MIN_VOLUME_USD/1e6:.0f}M+ volume\n"
+            f"⚡ Threads: {WORKERS}  ·  Step: ~2s\n"
+            f"🎯 Signal gate: score ≥{MIN_SCORE}/10 · R/R ≥{MIN_RR}×\n"
+            f"🛡️ Risk: {RISK_PER_TRADE*100:.0f}%/trade · Daily stop: {DAILY_LOSS_LIMIT*100:.0f}%\n"
+            f"🕐 Alert cooldown: {ALERT_COOLDOWN//3600}h per coin\n\n"
+            f"{'🤖 Auto-execution: ENABLED (Bitget)' if _wallet_str else '📊 Signal-only mode'}"
         )
 
         # Force universe load on startup with retries
