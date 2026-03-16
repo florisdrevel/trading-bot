@@ -74,7 +74,7 @@ MAX_LEVERAGE     = 20       # Hard cap regardless of signal
 SL_MULT          = 1.5      # SL  = entry ± 1.8×ATR
 TP1_MULT         = 1.0      # TP1 = entry ± 1.2×ATR  (35% close)
 TP2_MULT         = 3.5      # TP2 = entry ± 3.0×ATR  (45% close)
-TP3_MULT         = 8.0      # TP3 = entry ± 5.5×ATR  (20% runner)
+TP3_MULT         = 5.0        # Realistic runner — achievable in current market      # TP3 = entry ± 5.5×ATR  (20% runner)
 
 # Partial close percentages
 TP1_CLOSE_PCT    = 0.35     # Close 35% at TP1
@@ -684,6 +684,7 @@ class SignalResult:
     sl:           float
     rr:           float
     atr:          float
+    regime:       str = "RANGING"   # TRENDING / RANGING / VOLATILE
     reasons:      list[str] = field(default_factory=list)
     # indicator snapshot
     rsi:          float = 0
@@ -905,31 +906,46 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
         return None
 
     # ── HTF Bias filter — only trade WITH the daily trend ────────
-    # BTC daily EMA50/EMA200 determines macro direction.
-    # Trading against the trend is the #1 cause of unnecessary losses.
     htf_bias, bias_reason = get_htf_bias()
     if htf_bias == "SHORT" and direction == "LONG":
-        return None   # don't long in a downtrend
+        return None
     if htf_bias == "LONG"  and direction == "SHORT":
-        return None   # don't short in an uptrend
+        return None
     if htf_bias != "NEUTRAL":
         reasons.append(f"HTF {htf_bias} bias confirmed")
+
+    # ── Market Regime — adapt TP3 and risk to conditions ──────
+    regime, adx, atr_mult, regime_reason = get_market_regime()
+
+    # Volatile: skip entirely — risk not worth it
+    if regime == "VOLATILE" and atr_mult > 3.0:
+        return None
+
+    reasons.append(f"Regime: {regime} ADX={adx:.0f}")
 
     # ── ATR-based levels ──
     atr = _f(r1.get("atr"))
     if atr <= 0:
         atr = price * 0.012
 
+    # Regime-adaptive TP3:
+    # TRENDING (ADX>25): full 5x ATR runner
+    # RANGING  (ADX<20): no runner — exit fully at TP2
+    # VOLATILE (ATR spike): smaller 3x ATR runner
+    _tp3_mult = TP3_MULT
+    if regime == "RANGING":  _tp3_mult = TP2_MULT  # collapse TP3 into TP2
+    elif regime == "VOLATILE": _tp3_mult = 3.0
+
     if direction == "LONG":
         sl  = round(price - atr * SL_MULT,  8)
         tp1 = round(price + atr * TP1_MULT, 8)
         tp2 = round(price + atr * TP2_MULT, 8)
-        tp3 = round(price + atr * TP3_MULT, 8)
+        tp3 = round(price + atr * _tp3_mult, 8)
     else:
         sl  = round(price + atr * SL_MULT,  8)
         tp1 = round(price - atr * TP1_MULT, 8)
         tp2 = round(price - atr * TP2_MULT, 8)
-        tp3 = round(price - atr * TP3_MULT, 8)
+        tp3 = round(price - atr * _tp3_mult, 8)
 
     risk   = abs(price - sl)
     reward = abs(tp2 - price)
@@ -951,6 +967,7 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
         symbol=symbol, direction=direction, score=score,
         confidence=confidence, price=price, entry=price,
         tp1=tp1, tp2=tp2, tp3=tp3, sl=sl, rr=rr, atr=round(atr, 8),
+        regime=regime,
         reasons=reasons[:6],
         rsi=round(rsi1h, 1), macd_h=round(mh1, 4), adx=round(adx_val, 1),
         vol_ratio=round(vr1h, 2), bb_pct=round(bb_pct, 2), willr=round(wr, 1),
@@ -1184,6 +1201,65 @@ def format_scan_summary(signals: list, scanned: int, passed: int, elapsed: float
         f"{scanned} coins  {passed} passed  "
         f"<b>{len(signals)} signals</b> ({longs}L/{shorts}S  {elite} elite)  {elapsed:.0f}s"
     )
+
+
+# ══════════════════════════════════════════════════════
+#  MARKET REGIME DETECTOR
+#  Trending  → ADX > 25 on BTC daily → full TP3, normal leverage
+#  Ranging   → ADX < 20 on BTC daily → TP2 as final target, lower leverage
+#  Volatile  → ATR spike > 2x normal → reduce size, tighter SL
+#  Updated every hour alongside HTF bias
+# ══════════════════════════════════════════════════════
+
+_regime_cache = {"regime": "RANGING", "adx": 0.0, "atr_mult": 1.0,
+                 "ts": 0.0, "reason": "initialising"}
+_REGIME_TTL   = 3600
+
+def get_market_regime() -> tuple:
+    """
+    Returns (regime, adx, atr_multiplier, reason)
+    regime: "TRENDING" | "RANGING" | "VOLATILE"
+    """
+    global _regime_cache
+    if time.time() - _regime_cache["ts"] < _REGIME_TTL:
+        return (_regime_cache["regime"], _regime_cache["adx"],
+                _regime_cache["atr_mult"], _regime_cache["reason"])
+    try:
+        df = fetch_ohlcv("BTC/USDT", "1d", 50)
+        if df is None or len(df) < 30:
+            return "RANGING", 0.0, 1.0, "insufficient data"
+
+        df = enrich(df)
+
+        # ADX from last candle
+        adx   = float(df.iloc[-1].get("adx", 0) or 0)
+
+        # ATR ratio: current ATR vs 20-day average ATR
+        atrs  = df["atr"].dropna().tail(20)
+        avg_atr = float(atrs.mean()) if len(atrs) > 5 else 0
+        cur_atr = float(df.iloc[-1].get("atr", avg_atr) or avg_atr)
+        atr_mult = cur_atr / avg_atr if avg_atr > 0 else 1.0
+
+        # Classify regime
+        if atr_mult > 2.0:
+            regime = "VOLATILE"
+            reason = f"ATR spike {atr_mult:.1f}x normal — reducing size"
+        elif adx > 25:
+            regime = "TRENDING"
+            reason = f"ADX={adx:.0f} strong trend — full TP3 active"
+        else:
+            regime = "RANGING"
+            reason = f"ADX={adx:.0f} choppy — TP2 is final target"
+
+        _regime_cache = {"regime": regime, "adx": adx,
+                         "atr_mult": atr_mult, "ts": time.time(),
+                         "reason": reason}
+        print(f"  [REGIME] {regime} — {reason}")
+        return regime, adx, atr_mult, reason
+
+    except Exception as e:
+        print(f"  [REGIME] Error: {e}")
+        return "RANGING", 0.0, 1.0, str(e)
 
 
 # ══════════════════════════════════════════════════════
