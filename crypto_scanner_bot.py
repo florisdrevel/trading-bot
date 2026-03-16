@@ -63,6 +63,9 @@ HTF_CACHE_TTL    = {
     "1d": 1800,  # re-fetch 1d data every 30 minutes
 }
 
+# OHLCV cache — shared across threads
+_ohlcv_cache: dict = {}
+
 # ══════════════════════════════════════════════════════
 #  FUTURES STRATEGY PARAMETERS  — VOLATILITY HARVESTER
 # ══════════════════════════════════════════════════════
