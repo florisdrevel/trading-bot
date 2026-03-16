@@ -999,9 +999,9 @@ def analyse_one(sym: str, ticker: dict) -> Optional["SignalResult"]:
     Full pipeline for one symbol.
     Layers: pre-filter → session mult → indicators → SMC (FVG/sweep/OB)
     """
-    passes, _ = pre_filter(ticker)
+    passes, reason = pre_filter(ticker)
     if not passes:
-        return None
+        return None  # pre_filter blocked
 
     session_name, session_mult = get_session()
 
@@ -1416,6 +1416,17 @@ class Scanner:
         filtered = 0
 
         # Concurrent analysis across all qualifying coins
+        # Debug: count how many pass pre_filter
+        _pf_pass = sum(1 for _, t in universe if pre_filter(t)[0])
+        if _pf_pass == 0 and len(universe) > 0:
+            print(f"  ⚠️  ALL {len(universe)} coins blocked by pre_filter")
+            # Show why first 3 fail
+            for sym, t in universe[:3]:
+                _, reason = pre_filter(t)
+                print(f"     {sym}: {reason}")
+        else:
+            print(f"  ✅  {_pf_pass}/{len(universe)} coins pass pre_filter")
+
         with ThreadPoolExecutor(max_workers=WORKERS) as pool:
             futures = {
                 pool.submit(analyse_one, sym, ticker): sym
