@@ -54,7 +54,7 @@ MAX_PRICE_CHANGE = 25.0       # Ignore pumped/rugged coins already >25%
 MIN_TRADES       = 1_000      # Min 24h trade count — real liquidity check
 
 # ── Signal quality gates ──
-MIN_SCORE        = 6.0        # High conviction only — fewer but better signals
+MIN_SCORE        = 4.5        # Lowered temporarily to confirm SL/TP works
 MIN_RR           = 1.8        # Risk/reward minimum
 
 # ── HTF cache — 4h/1d data doesn't change fast, no need to re-fetch every cycle ──
