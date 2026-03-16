@@ -1151,75 +1151,18 @@ def fmt_price(p: float) -> str:
     return f"${p:.8f}"
 
 def format_signal_msg(s, rank: int, total: int) -> str:
-    arrow   = "\U0001f4c8" if s.direction == "LONG" else "\U0001f4c9"
-    pnl_24  = f"+{s.pct_24h}%" if s.pct_24h >= 0 else f"{s.pct_24h}%"
-    pos     = calc_position(s)
-    reasons_str = "\n".join(f"  \u2022 {r}" for r in s.reasons)
-    session_name, _ = get_session()
-
-    risk_dist = abs(s.entry - s.sl)
-    tp2_dist  = abs(s.tp2 - s.entry)
-    rr_real   = round(tp2_dist / risk_dist, 2) if risk_dist > 0 else 0
-
-    qty_total = pos["notional"] / s.entry if s.entry > 0 else 0
-    qty_tp1   = round(qty_total * TP1_CLOSE_PCT, 6)
-    qty_tp2   = round(qty_total * TP2_CLOSE_PCT, 6)
-    qty_tp3   = round(qty_total * TP3_CLOSE_PCT, 6)
-
-    base = s.symbol.split("/")[0]
-    sq   = "  \u26a1 TTM SQUEEZE\n" if s.squeeze else ""
-
+    """Compact one-liner signal — bot handles the rest."""
+    arrow = "📈" if s.direction == "LONG" else "📉"
+    conf  = getattr(s, "confidence", "")
+    sess  = getattr(s, "session", "")
+    regime = getattr(s, "regime", "")
+    regime_icon = "📈" if regime == "TRENDING" else ("⚡" if regime == "VOLATILE" else "↔️")
     return (
-        f"{'━'*38}\n"
-        f"{arrow}  <b>{s.direction} \u00b7 {s.symbol}</b>\n"
-        f"{pos['tier']}  \u00b7  Score <b>{s.score}/10</b>  \u00b7  <b>{session_name}</b> session\n"
-        f"{'━'*38}\n"
-        f"\n"
-        f"<b>1\u20e3  TICKER</b>\n"
-        f"  {s.symbol}  ({s.direction})  \u00b7  24h: {pnl_24}\n"
-        f"\n"
-        f"<b>2\u20e3  LEVERAGE</b>\n"
-        f"  <b>{pos['leverage']}x</b>  (ATR {pos['atr_pct']}%  \u2192  {pos['regime']} vol regime)\n"
-        f"\n"
-        f"<b>3\u20e3  POSITION SIZE</b>\n"
-        f"  Notional  <b>${pos['notional']:,.0f}</b>\n"
-        f"  Margin    ${pos['margin_usd']:,.0f}  \u00b7  Risk ${pos['risk_usd']:,.0f} ({pos['risk_pct']}%)\n"
-        f"  Qty       \u2248{qty_total:.4g} {base}\n"
-        f"\n"
-        f"<b>4\u20e3  ENTRY</b>\n"
-        f"  <b>{fmt_price(s.entry)}</b>  (market or limit \u00b10.1%)\n"
-        f"\n"
-        f"<b>5\u20e3  STOP LOSS  \U0001f6d1</b>\n"
-        f"  <b>{fmt_price(s.sl)}</b>  ({pos['sl_pct']}%  \u00b7  {SL_MULT}\u00d7ATR)\n"
-        f"  \u2192 Set as stop-market immediately\n"
-        f"\n"
-        f"<b>6\u20e3  TAKE PROFITS</b>\n"
-        f"  TP1  {fmt_price(s.tp1)}  \u2192 close 35%  (${pos['tp1_close_usd']:,}  \u00b7  {qty_tp1:.4g} {base})\n"
-        f"       \u2935 Move SL to break-even\n"
-        f"  TP2  <b>{fmt_price(s.tp2)}</b>  \u2192 close 45%  (${pos['tp2_close_usd']:,}  \u00b7  {qty_tp2:.4g} {base})  R/R <b>{rr_real}\u00d7</b>\n"
-        f"       \u2935 Trail stop 1.5\u00d7ATR\n"
-        f"  TP3  {fmt_price(s.tp3)}  \u2192 close 20%  (${pos['tp3_close_usd']:,}  \u00b7  {qty_tp3:.4g} {base})  \U0001f680\n"
-        f"\n"
-        f"<b>\U0001f4ca  INDICATORS</b>\n"
-        f"  RSI {s.rsi}  \u00b7  MACD {s.macd_h:+.4f}  \u00b7  ADX {s.adx}\n"
-        f"  Vol {s.vol_ratio}\u00d7  \u00b7  BB% {s.bb_pct}  \u00b7  W%R {s.willr}\n"
-        f"{sq}"
-        f"<b>\U0001f9e0  CONFLUENCE</b>\n{reasons_str}\n"
-        f"{'━'*38}\n"
-        f"<i>Signal #{rank}  \u00b7  Futures  \u00b7  SL mandatory</i>"
-    )
-
-def format_scan_summary(signals: list, scanned: int, passed: int, elapsed: float) -> str:
-    from datetime import datetime, timezone as tz
-    ts     = datetime.now(tz.utc).strftime("%H:%M UTC")
-    longs  = sum(1 for s in signals if s.direction == "LONG")
-    shorts = sum(1 for s in signals if s.direction == "SHORT")
-    elite  = sum(1 for s in signals if s.score >= 7.0)
-    sess, _= get_session()
-    return (
-        f"\U0001f50d <b>Scan</b> [{ts}] [{sess}]  "
-        f"{scanned} coins  {passed} passed  "
-        f"<b>{len(signals)} signals</b> ({longs}L/{shorts}S  {elite} elite)  {elapsed:.0f}s"
+        f"{arrow} <b>{s.direction} {s.symbol}</b> {conf}\n"
+        f"Score <b>{s.score:.1f}</b> · {sess} · R/R <b>{s.rr:.1f}×</b> · {regime_icon} {regime}\n"
+        f"Entry <b>{fmt_price(s.entry)}</b> · "
+        f"SL {fmt_price(s.sl)} · "
+        f"TP2 {fmt_price(s.tp2)}"
     )
 
 
