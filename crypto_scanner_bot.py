@@ -904,12 +904,6 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     if confirms < MIN_CONFIRMATIONS:
         return None
 
-    # Dead session quality gate — require higher score outside active hours
-    _hour = ts_now.hour if hasattr(ts_now, 'hour') else 0
-    _in_dead = not any(s <= _hour < e for s,e in SESSION_WINDOWS.items())
-    if _in_dead and score < 6.5:
-        return None
-
     # ── HTF Bias filter — only trade WITH the daily trend ────────
     # BTC daily EMA50/EMA200 determines macro direction.
     # Trading against the trend is the #1 cause of unnecessary losses.
