@@ -50,7 +50,7 @@ MARGIN_MODE        = "isolated"       # isolated per trade — safest
 
 # Risk config — mirrors the scanner bot
 RISK_PCT           = 0.01             # 1% account per base signal
-MAX_OPEN_POSITIONS = 1                # 1 at a time until SL/TP confirmed working
+MAX_OPEN_POSITIONS = 3                # 3 concurrent, each risking 1% independently
 DAILY_LOSS_LIMIT   = 0.05             # 5% daily loss → halt
 MAX_LEVERAGE       = 20
 
