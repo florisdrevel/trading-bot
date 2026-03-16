@@ -1027,6 +1027,10 @@ def analyse_one(sym: str, ticker: dict) -> Optional["SignalResult"]:
         # ── Session score multiplier ──────────────────────────────
         result.score = round(min(result.score * session_mult, 10.0), 2)
 
+        # Re-check MIN_SCORE after session multiplier applied
+        if result.score < MIN_SCORE:
+            return None
+
         # ── SMC confluence bonuses ────────────────────────────────
         sweep   = detect_liquidity_sweep(df1h, lookback=15)
         ob      = detect_order_block(df1h, lookback=40)
