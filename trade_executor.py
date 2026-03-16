@@ -175,17 +175,26 @@ class BitgetClient:
         import hmac, hashlib, base64, json as _json, time as _time
         sym  = symbol.replace("/", "").replace(":USDT", "").upper()
         ts   = str(int(_time.time() * 1000))
-        # Get price precision for this symbol
+        # Get price precision from ccxt market data
         try:
-            sym_info    = self.get_symbol_info(symbol)
-            price_place = int(sym_info.get("pricePlace", 4))
+            markets     = self.exchange.load_markets()
+            mkey        = f"{symbol.split('/')[0]}/USDT:USDT"
+            market      = markets.get(mkey, {})
+            prec        = market.get("precision", {})
+            # ccxt precision is the tick size (e.g. 0.0001 = 4 decimals)
+            price_tick  = prec.get("price", 0.0001)
+            size_tick   = prec.get("amount", 1)
+            import math
+            price_place = max(0, -int(math.floor(math.log10(float(price_tick))))) if price_tick and float(price_tick) > 0 else 4
+            size_place  = max(0, -int(math.floor(math.log10(float(size_tick))))) if size_tick and float(size_tick) > 0 and float(size_tick) < 1 else 0
             price_str   = f"{trigger_price:.{price_place}f}"
-            size_place  = int(sym_info.get("volumePlace", 4))
             size_str    = f"{size:.{size_place}f}"
         except Exception:
             price_str = _fmt_price(trigger_price)
             size_str  = _fmt_size(size)
 
+        # One-way mode: holdSide = "buy" for long, "sell" for short
+        hs = "buy" if hold_side == "long" else "sell"
         body = {
             "symbol":       sym,
             "productType":  "USDT-FUTURES",
@@ -194,7 +203,7 @@ class BitgetClient:
             "triggerPrice": price_str,
             "triggerType":  "mark_price",
             "executePrice": "0",
-            "holdSide":     hold_side,
+            "holdSide":     hs,
             "size":         size_str,
         }
         body_str = _json.dumps(body)
@@ -229,17 +238,26 @@ class BitgetClient:
         import hmac, hashlib, base64, json as _json, time as _time
         sym  = symbol.replace("/", "").replace(":USDT", "").upper()
         ts   = str(int(_time.time() * 1000))
-        # Get price precision for this symbol
+        # Get price precision from ccxt market data
         try:
-            sym_info    = self.get_symbol_info(symbol)
-            price_place = int(sym_info.get("pricePlace", 4))
+            markets     = self.exchange.load_markets()
+            mkey        = f"{symbol.split('/')[0]}/USDT:USDT"
+            market      = markets.get(mkey, {})
+            prec        = market.get("precision", {})
+            # ccxt precision is the tick size (e.g. 0.0001 = 4 decimals)
+            price_tick  = prec.get("price", 0.0001)
+            size_tick   = prec.get("amount", 1)
+            import math
+            price_place = max(0, -int(math.floor(math.log10(float(price_tick))))) if price_tick and float(price_tick) > 0 else 4
+            size_place  = max(0, -int(math.floor(math.log10(float(size_tick))))) if size_tick and float(size_tick) > 0 and float(size_tick) < 1 else 0
             price_str   = f"{trigger_price:.{price_place}f}"
-            size_place  = int(sym_info.get("volumePlace", 4))
             size_str    = f"{size:.{size_place}f}"
         except Exception:
             price_str = _fmt_price(trigger_price)
             size_str  = _fmt_size(size)
 
+        # One-way mode: holdSide = "buy" for long, "sell" for short
+        hs = "buy" if hold_side == "long" else "sell"
         body = {
             "symbol":       sym,
             "productType":  "USDT-FUTURES",
@@ -248,7 +266,7 @@ class BitgetClient:
             "triggerPrice": price_str,
             "triggerType":  "mark_price",
             "executePrice": "0",
-            "holdSide":     hold_side,
+            "holdSide":     hs,
             "size":         size_str,
         }
         body_str = _json.dumps(body)
