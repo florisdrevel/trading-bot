@@ -189,13 +189,14 @@ class BitgetClient:
         sym    = f"{symbol.split('/')[0]}/USDT:USDT"
         side   = "sell" if hold_side == "long" else "buy"
         params = {
-            "takeProfitPrice": trigger_price,
-            "reduceOnly":      True,
+            "stopPrice":   trigger_price,
+            "triggerType": "mark_price",
+            "reduceOnly":  True,
         }
         if client_oid:
             params["clientOid"] = client_oid
-        order = self.exchange.create_order(sym, "market", side, size,
-                                            params=params)
+        order = self.exchange.create_order(
+            sym, "take_profit_market", side, size, params=params)
         return {"orderId": order.get("id", "")}
 
     def modify_sl_order(self, order_id: str, symbol: str,
@@ -492,6 +493,14 @@ class TradeExecutor:
             min_size = float(sym_info.get("minTradeNum", 0.001))
             size_precision = int(sym_info.get("volumePlace", 3))
             qty = max(round(notional / entry, size_precision), min_size)
+
+            # Check minimum notional — skip if trade is too small for exchange
+            min_notional = min_size * entry
+            if qty * entry < min_notional * 1.1:
+                tg(f"⚠️ {symbol} skipped — position too small "
+                   f"(${qty*entry:.2f} < min ${min_notional:.2f}). "
+                   f"Deposit more funds to trade this coin.")
+                return False
 
             print(f"\n  [EX] Opening {direction} {symbol}")
             print(f"       Balance: ${balance:.2f}  Risk: ${risk_usd:.2f}")
@@ -989,4 +998,3 @@ if __name__ == "__main__":
             print("\n  Connection OK ✅")
         except Exception as e:
             print(f"  Connection FAILED: {e}")
- 
