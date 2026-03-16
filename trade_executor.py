@@ -50,7 +50,7 @@ MARGIN_MODE        = "isolated"       # isolated per trade — safest
 
 # Risk config — mirrors the scanner bot
 RISK_PCT           = 0.01             # 1% account per base signal
-MAX_OPEN_POSITIONS = 3                # 3 concurrent positions — maximise signal capture
+MAX_OPEN_POSITIONS = 1                # 1 at a time until SL/TP confirmed working
 DAILY_LOSS_LIMIT   = 0.05             # 5% daily loss → halt
 MAX_LEVERAGE       = 20
 
@@ -175,16 +175,27 @@ class BitgetClient:
         import hmac, hashlib, base64, json as _json, time as _time
         sym  = symbol.replace("/", "").replace(":USDT", "").upper()
         ts   = str(int(_time.time() * 1000))
+        # Get price precision for this symbol
+        try:
+            sym_info    = self.get_symbol_info(symbol)
+            price_place = int(sym_info.get("pricePlace", 4))
+            price_str   = f"{trigger_price:.{price_place}f}"
+            size_place  = int(sym_info.get("volumePlace", 4))
+            size_str    = f"{size:.{size_place}f}"
+        except Exception:
+            price_str = _fmt_price(trigger_price)
+            size_str  = _fmt_size(size)
+
         body = {
             "symbol":       sym,
             "productType":  "USDT-FUTURES",
             "marginCoin":   "USDT",
             "planType":     "loss_plan",
-            "triggerPrice": _fmt_price(trigger_price),
+            "triggerPrice": price_str,
             "triggerType":  "mark_price",
             "executePrice": "0",
             "holdSide":     hold_side,
-            "size":         _fmt_size(size),
+            "size":         size_str,
         }
         body_str = _json.dumps(body)
         path     = "/api/v2/mix/order/place-tpsl-order"
@@ -218,16 +229,27 @@ class BitgetClient:
         import hmac, hashlib, base64, json as _json, time as _time
         sym  = symbol.replace("/", "").replace(":USDT", "").upper()
         ts   = str(int(_time.time() * 1000))
+        # Get price precision for this symbol
+        try:
+            sym_info    = self.get_symbol_info(symbol)
+            price_place = int(sym_info.get("pricePlace", 4))
+            price_str   = f"{trigger_price:.{price_place}f}"
+            size_place  = int(sym_info.get("volumePlace", 4))
+            size_str    = f"{size:.{size_place}f}"
+        except Exception:
+            price_str = _fmt_price(trigger_price)
+            size_str  = _fmt_size(size)
+
         body = {
             "symbol":       sym,
             "productType":  "USDT-FUTURES",
             "marginCoin":   "USDT",
             "planType":     "profit_plan",
-            "triggerPrice": _fmt_price(trigger_price),
+            "triggerPrice": price_str,
             "triggerType":  "mark_price",
             "executePrice": "0",
             "holdSide":     hold_side,
-            "size":         _fmt_size(size),
+            "size":         size_str,
         }
         body_str = _json.dumps(body)
         path     = "/api/v2/mix/order/place-tpsl-order"
