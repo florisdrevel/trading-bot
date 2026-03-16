@@ -57,11 +57,11 @@ MAX_LEVERAGE       = 20
 # TP/SL multipliers (must match scanner bot)
 SL_MULT            = 1.5
 TP1_MULT           = 1.0
-TP2_MULT           = 2.8
-TP3_MULT           = 4.5
-TP1_CLOSE_PCT      = 0.35
-TP2_CLOSE_PCT      = 0.45
-TP3_CLOSE_PCT      = 0.20
+TP2_MULT           = 3.5
+TP3_MULT           = 8.0
+TP1_CLOSE_PCT      = 0.25
+TP2_CLOSE_PCT      = 0.35
+TP3_CLOSE_PCT      = 0.40
 
 MONITOR_INTERVAL   = 10              # seconds between position checks
 ORDER_TIMEOUT      = 30              # seconds to wait for order fill
@@ -762,12 +762,15 @@ class TradeExecutor:
 
     def _calc_partial_pnl(self, trade: ActiveTrade,
                            exit_price: float, qty: float) -> float:
+        """
+        Correct P&L: qty * price_change (no leverage multiplier).
+        Leverage affects margin posted, not P&L — Bitget handles this correctly.
+        This function is for Telegram reporting only.
+        """
         if trade.direction == "LONG":
-            return (exit_price - trade.entry_price) / trade.entry_price \
-                   * qty * exit_price * trade.leverage
+            return (exit_price - trade.entry_price) * qty
         else:
-            return (trade.entry_price - exit_price) / trade.entry_price \
-                   * qty * exit_price * trade.leverage
+            return (trade.entry_price - exit_price) * qty
 
     # ── Message formatters ─────────────────────────────────────
     def _fmt_open(self, t: ActiveTrade, balance: float,
