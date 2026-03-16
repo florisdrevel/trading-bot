@@ -55,7 +55,7 @@ MIN_TRADES       = 1_000      # Min 24h trade count — real liquidity check
 
 # ── Signal quality gates ──
 MIN_SCORE        = 4.5        # Raised from 2.5 — kills noise, keeps quality signals
-MIN_RR           = 1.8        # Risk/reward minimum
+MIN_RR           = 2.5        # Risk/reward minimum
 
 # ── HTF cache — 4h/1d data doesn't change fast, no need to re-fetch every cycle ──
 HTF_CACHE_TTL    = {
@@ -73,8 +73,8 @@ MAX_LEVERAGE     = 20       # Hard cap regardless of signal
 # ATR multipliers for all levels
 SL_MULT          = 1.5      # SL  = entry ± 1.8×ATR
 TP1_MULT         = 1.0      # TP1 = entry ± 1.2×ATR  (35% close)
-TP2_MULT         = 2.8      # TP2 = entry ± 3.0×ATR  (45% close)
-TP3_MULT         = 4.5      # TP3 = entry ± 5.5×ATR  (20% runner)
+TP2_MULT         = 3.5      # TP2 = entry ± 3.0×ATR  (45% close)
+TP3_MULT         = 8.0      # TP3 = entry ± 5.5×ATR  (20% runner)
 
 # Partial close percentages
 TP1_CLOSE_PCT    = 0.35     # Close 35% at TP1
@@ -902,6 +902,12 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     if score < MIN_SCORE:
         return None
     if confirms < MIN_CONFIRMATIONS:
+        return None
+
+    # Dead session quality gate — require higher score outside active hours
+    _hour = ts_now.hour if hasattr(ts_now, 'hour') else 0
+    _in_dead = not any(s <= _hour < e for s,e in SESSION_WINDOWS.items())
+    if _in_dead and score < 6.5:
         return None
 
     # ── HTF Bias filter — only trade WITH the daily trend ────────
