@@ -54,7 +54,7 @@ MAX_PRICE_CHANGE = 25.0       # Ignore pumped/rugged coins already >25%
 MIN_TRADES       = 1_000      # Min 24h trade count — real liquidity check
 
 # ── Signal quality gates ──
-MIN_SCORE        = 4.5        # Raised from 2.5 — kills noise, keeps quality signals
+MIN_SCORE        = 6.0        # High conviction only — fewer but better signals
 MIN_RR           = 1.8        # Risk/reward minimum
 
 # ── HTF cache — 4h/1d data doesn't change fast, no need to re-fetch every cycle ──
@@ -1461,6 +1461,21 @@ class Scanner:
             print(f"  ✅ News window cleared — signals resuming")
 
         # Guard 3: Open risk check
+        # Sync guard with executor's actual open positions
+        if _EXECUTOR_AVAILABLE and _trade_executor is not None:
+            import os as _os4
+            if _os4.getenv("BITGET_API_KEY"):
+                try:
+                    from trade_executor import EXECUTOR_OPEN_SYMBOLS
+                    # Remove any positions the executor has already closed
+                    stale_guard = [s for s in list(guard.open_trades.keys())
+                                   if s not in EXECUTOR_OPEN_SYMBOLS]
+                    for s in stale_guard:
+                        guard.remove_trade(s)
+                        print(f"  [SYNC] Cleared closed position from guard: {s}")
+                except Exception:
+                    pass
+
         over_risk, risk_msg = guard.check_open_risk()
         if over_risk:
             print(f"  ⚠️  Max open risk reached — suppressing new signals")
