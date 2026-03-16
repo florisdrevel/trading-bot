@@ -527,7 +527,7 @@ class TradeExecutor:
             # Step 3: Immediately place SL (reduce-only)
             sl_oid = _client_oid("sl")
             sl_order = self.client.place_sl_order(
-                symbol, entry_side, qty, sl, hold_side, client_oid=sl_oid)
+                symbol, qty, sl, hold_side, client_oid=sl_oid)
             sl_order_id = sl_order.get("orderId", "") if sl_order else ""
 
             # Step 4: Place TP1 (35% reduce-only limit)
