@@ -55,7 +55,7 @@ MIN_TRADES       = 1_000      # Min 24h trade count — real liquidity check
 
 # ── Signal quality gates ──
 MIN_SCORE        = 4.5        # Raised from 2.5 — kills noise, keeps quality signals
-MIN_RR           = 2.5        # Risk/reward minimum
+MIN_RR           = 1.8        # Risk/reward minimum
 
 # ── HTF cache — 4h/1d data doesn't change fast, no need to re-fetch every cycle ──
 HTF_CACHE_TTL    = {
