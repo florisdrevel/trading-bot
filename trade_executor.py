@@ -180,11 +180,11 @@ class BitgetClient:
             "productType":  "USDT-FUTURES",
             "marginCoin":   "USDT",
             "planType":     "loss_plan",
-            "triggerPrice": str(round(trigger_price, 8)),
+            "triggerPrice": _fmt_price(trigger_price),
             "triggerType":  "mark_price",
             "executePrice": "0",
             "holdSide":     hold_side,
-            "size":         str(round(size, 6)),
+            "size":         _fmt_size(size),
         }
         body_str = _json.dumps(body)
         path     = "/api/v2/mix/order/place-tpsl-order"
@@ -223,11 +223,11 @@ class BitgetClient:
             "productType":  "USDT-FUTURES",
             "marginCoin":   "USDT",
             "planType":     "profit_plan",
-            "triggerPrice": str(round(trigger_price, 8)),
+            "triggerPrice": _fmt_price(trigger_price),
             "triggerType":  "mark_price",
             "executePrice": "0",
             "holdSide":     hold_side,
-            "size":         str(round(size, 6)),
+            "size":         _fmt_size(size),
         }
         body_str = _json.dumps(body)
         path     = "/api/v2/mix/order/place-tpsl-order"
