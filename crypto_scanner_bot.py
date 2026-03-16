@@ -976,6 +976,24 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     )
 
 
+def pre_filter(ticker: dict) -> tuple:
+    """
+    Quick pre-filter before expensive OHLCV fetch.
+    Returns (passes: bool, reason: str)
+    """
+    vol    = ticker.get("quoteVolume") or 0
+    pct    = abs(ticker.get("percentage") or 0)
+    trades = ticker.get("count") or 0
+
+    if vol < MIN_VOLUME_USD:
+        return False, f"vol ${vol/1e6:.1f}M < ${MIN_VOLUME_USD/1e6:.0f}M"
+    if pct < MIN_PRICE_CHANGE:
+        return False, f"move {pct:.2f}% < {MIN_PRICE_CHANGE}%"
+    if trades < MIN_TRADES:
+        return False, f"trades {trades} < {MIN_TRADES}"
+    return True, "ok"
+
+
 def analyse_one(sym: str, ticker: dict) -> Optional["SignalResult"]:
     """
     Full pipeline for one symbol.
