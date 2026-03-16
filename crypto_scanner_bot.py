@@ -49,7 +49,7 @@ HEARTBEAT_EVERY  = 3600      # Telegram status ping interval (seconds)
 
 # ── Pre-filter thresholds (cheap checks before heavy indicator work) ──
 MIN_VOLUME_USD   = 5_000_000  # 24h quote volume minimum — kills illiquid noise
-MIN_PRICE_CHANGE = 0.5        # Abs 24h price change % — only moving coins
+MIN_PRICE_CHANGE = 0.1        # Lowered — catch setups in low-vol market
 MAX_PRICE_CHANGE = 25.0       # Ignore pumped/rugged coins already >25%
 MIN_TRADES       = 1_000      # Min 24h trade count — real liquidity check
 
@@ -980,17 +980,16 @@ def pre_filter(ticker: dict) -> tuple:
     """
     Quick pre-filter before expensive OHLCV fetch.
     Returns (passes: bool, reason: str)
+    Volume check guarantees liquidity — trade count removed
+    as Binance doesn't reliably return it.
     """
-    vol    = ticker.get("quoteVolume") or 0
-    pct    = abs(ticker.get("percentage") or 0)
-    trades = ticker.get("count") or 0
+    vol = ticker.get("quoteVolume") or 0
+    pct = abs(ticker.get("percentage") or 0)
 
     if vol < MIN_VOLUME_USD:
         return False, f"vol ${vol/1e6:.1f}M < ${MIN_VOLUME_USD/1e6:.0f}M"
     if pct < MIN_PRICE_CHANGE:
         return False, f"move {pct:.2f}% < {MIN_PRICE_CHANGE}%"
-    if trades < MIN_TRADES:
-        return False, f"trades {trades} < {MIN_TRADES}"
     return True, "ok"
 
 
