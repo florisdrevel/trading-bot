@@ -50,7 +50,7 @@ MARGIN_MODE        = "isolated"       # isolated per trade — safest
 
 # Risk config — mirrors the scanner bot
 RISK_PCT           = 0.01             # 1% account per base signal
-MAX_OPEN_POSITIONS = 2                # 2 concurrent positions, each properly risk-sized
+MAX_OPEN_POSITIONS = 3                # 3 concurrent positions — maximise signal capture
 DAILY_LOSS_LIMIT   = 0.05             # 5% daily loss → halt
 MAX_LEVERAGE       = 20
 
@@ -469,8 +469,14 @@ class TradeExecutor:
                 tg(f"⚠️ Insufficient balance: ${balance:.2f}")
                 return False
 
-            # Calculate position size
-            risk_usd = min(balance * RISK_PCT, balance * 0.025)
+            # Get market regime for adaptive sizing
+            regime = getattr(sig, "regime", "RANGING")
+
+            # Calculate position size — reduce in volatile conditions
+            base_risk = RISK_PCT
+            if regime == "VOLATILE":
+                base_risk = RISK_PCT * 0.5   # half size in volatile markets
+            risk_usd = min(balance * base_risk, balance * 0.025)
             sl_dist  = abs(entry - sl) / entry
             if sl_dist <= 0:
                 return False
