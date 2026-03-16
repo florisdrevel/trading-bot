@@ -171,33 +171,89 @@ class BitgetClient:
     def place_sl_order(self, symbol: str, size: float,
                        trigger_price: float, hold_side: str,
                        client_oid: str = None) -> dict:
-        sym    = f"{symbol.split('/')[0]}/USDT:USDT"
-        side   = "sell" if hold_side == "long" else "buy"
-        params = {
-            "stopLossPrice": trigger_price,
-            "reduceOnly":    True,
+        """Place SL using Bitget native REST — most reliable method."""
+        import hmac, hashlib, base64, json as _json, time as _time
+        sym  = symbol.replace("/", "").replace(":USDT", "").upper()
+        ts   = str(int(_time.time() * 1000))
+        body = {
+            "symbol":       sym,
+            "productType":  "USDT-FUTURES",
+            "marginCoin":   "USDT",
+            "planType":     "loss_plan",
+            "triggerPrice": str(round(trigger_price, 8)),
+            "triggerType":  "mark_price",
+            "executePrice": "0",
+            "holdSide":     hold_side,
+            "size":         str(round(size, 6)),
         }
-        if client_oid:
-            params["clientOid"] = client_oid
-        order = self.exchange.create_order(sym, "market", side, size,
-                                            params=params)
-        return {"orderId": order.get("id", "")}
+        body_str = _json.dumps(body)
+        path     = "/api/v2/mix/order/place-tpsl-order"
+        msg      = ts + "POST" + path + body_str
+        sig      = base64.b64encode(
+            hmac.new(self.exchange.secret.encode(),
+                     msg.encode(), hashlib.sha256).digest()
+        ).decode()
+        import requests as _req
+        r = _req.post(
+            f"https://api.bitget.com{path}",
+            headers={
+                "ACCESS-KEY":        self.exchange.apiKey,
+                "ACCESS-SIGN":       sig,
+                "ACCESS-PASSPHRASE": self.exchange.password,
+                "ACCESS-TIMESTAMP":  ts,
+                "Content-Type":      "application/json",
+                "locale":            "en-US",
+            },
+            data=body_str, timeout=10
+        )
+        data = r.json()
+        if data.get("code") != "00000":
+            raise Exception(f"Bitget SL error {data.get('code')}: {data.get('msg')}")
+        return {"orderId": (data.get("data") or {}).get("orderId", "")}
 
     def place_tp_order(self, symbol: str, size: float,
                        trigger_price: float, hold_side: str,
                        client_oid: str = None) -> dict:
-        sym    = f"{symbol.split('/')[0]}/USDT:USDT"
-        side   = "sell" if hold_side == "long" else "buy"
-        params = {
-            "stopPrice":   trigger_price,
-            "triggerType": "mark_price",
-            "reduceOnly":  True,
+        """Place TP using Bitget native REST."""
+        import hmac, hashlib, base64, json as _json, time as _time
+        sym  = symbol.replace("/", "").replace(":USDT", "").upper()
+        ts   = str(int(_time.time() * 1000))
+        body = {
+            "symbol":       sym,
+            "productType":  "USDT-FUTURES",
+            "marginCoin":   "USDT",
+            "planType":     "profit_plan",
+            "triggerPrice": str(round(trigger_price, 8)),
+            "triggerType":  "mark_price",
+            "executePrice": "0",
+            "holdSide":     hold_side,
+            "size":         str(round(size, 6)),
         }
-        if client_oid:
-            params["clientOid"] = client_oid
-        order = self.exchange.create_order(
-            sym, "take_profit_market", side, size, params=params)
-        return {"orderId": order.get("id", "")}
+        body_str = _json.dumps(body)
+        path     = "/api/v2/mix/order/place-tpsl-order"
+        msg      = ts + "POST" + path + body_str
+        sig      = base64.b64encode(
+            hmac.new(self.exchange.secret.encode(),
+                     msg.encode(), hashlib.sha256).digest()
+        ).decode()
+        import requests as _req
+        r = _req.post(
+            f"https://api.bitget.com{path}",
+            headers={
+                "ACCESS-KEY":        self.exchange.apiKey,
+                "ACCESS-SIGN":       sig,
+                "ACCESS-PASSPHRASE": self.exchange.password,
+                "ACCESS-TIMESTAMP":  ts,
+                "Content-Type":      "application/json",
+                "locale":            "en-US",
+            },
+            data=body_str, timeout=10
+        )
+        data = r.json()
+        if data.get("code") != "00000":
+            raise Exception(f"Bitget TP error {data.get('code')}: {data.get('msg')}")
+        return {"orderId": (data.get("data") or {}).get("orderId", "")}
+
 
     def modify_sl_order(self, order_id: str, symbol: str,
                         new_trigger: float) -> bool:
@@ -566,6 +622,7 @@ class TradeExecutor:
 
             with self._lock:
                 self.active_trades[symbol] = trade
+                EXECUTOR_OPEN_SYMBOLS.add(symbol)
 
             # Telegram: trade opened
             notional_usd = qty * actual_price
@@ -689,6 +746,7 @@ class TradeExecutor:
 
         with self._lock:
             self.active_trades.pop(trade.symbol, None)
+            EXECUTOR_OPEN_SYMBOLS.discard(trade.symbol)
 
     def _handle_timeout(self, trade: ActiveTrade):
         """48h timeout — close everything."""
@@ -971,6 +1029,10 @@ class DepositMonitor:
         with self._lock:
             self.last_equity  = equity
             self.last_balance = balance
+
+# Shared open positions — scanner reads this to check risk
+# Executor updates it when trades open/close
+EXECUTOR_OPEN_SYMBOLS: set = set()
 
 executor         = TradeExecutor()
 deposit_monitor   = DepositMonitor(BitgetClient())
