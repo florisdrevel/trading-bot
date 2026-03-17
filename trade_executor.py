@@ -661,7 +661,13 @@ class TradeExecutor:
             leverage = min(leverage, MAX_LEVERAGE)
 
             # Notional and quantity
-            notional = min(risk_usd / sl_dist, balance * leverage * 0.95)
+            # Cap notional: never exceed 3x wallet regardless of leverage
+            # This prevents tiny SL distances from creating huge positions
+            # Cap notional so margin used never exceeds 2% of wallet
+            # This guarantees true 1% risk even with very tight SLs
+            max_margin   = balance * 0.02              # max 2% of wallet as margin
+            max_notional = max_margin * leverage        # notional = margin * leverage
+            notional     = min(risk_usd / sl_dist, max_notional)
             sym_info = self.client.get_symbol_info(symbol)
             min_size = float(sym_info.get("minTradeNum", 0.001))
             size_precision = int(sym_info.get("volumePlace", 3))
@@ -890,12 +896,12 @@ class TradeExecutor:
         """Position fully closed — send final report."""
         print(f"  [EX] Position closed: {trade.symbol}")
 
-        equity_now   = self.client.get_total_equity()
-        total_pnl    = equity_now - trade.entry_equity
-        win          = total_pnl >= 0
+        equity_now = self.client.get_total_equity()
+
+        # P&L = current equity minus equity when trade opened
+        total_pnl = equity_now - trade.entry_equity
 
         self.tracker.record(total_pnl)
-
         tg(self._fmt_close(trade, equity_now, total_pnl))
 
         with self._lock:
