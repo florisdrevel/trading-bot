@@ -141,11 +141,35 @@ class BitgetClient:
 
     def set_leverage(self, symbol: str, leverage: int,
                      hold_side: str = "long") -> bool:
+        """Set leverage via direct REST — more reliable than ccxt for Bitget."""
+        import hmac, hashlib, base64, json as _json, time as _time, requests as _req
+        sym = symbol.replace("/", "").replace(":USDT", "").upper()
+        ts  = str(int(_time.time() * 1000))
+        body = {
+            "symbol":      sym,
+            "productType": "USDT-FUTURES",
+            "marginCoin":  "USDT",
+            "leverage":    str(leverage),
+        }
+        body_str = _json.dumps(body)
+        path     = "/api/v2/mix/account/set-leverage"
+        msg      = ts + "POST" + path + body_str
+        sig      = base64.b64encode(
+            hmac.new(self.exchange.secret.encode(),
+                     msg.encode(), hashlib.sha256).digest()
+        ).decode()
         try:
-            sym = f"{symbol.split('/')[0]}/USDT:USDT"
-            self.exchange.set_leverage(leverage, sym,
-                                       {"marginMode": "isolated"})
-            return True
+            r = _req.post(f"https://api.bitget.com{path}", headers={
+                "ACCESS-KEY": self.exchange.apiKey, "ACCESS-SIGN": sig,
+                "ACCESS-PASSPHRASE": self.exchange.password,
+                "ACCESS-TIMESTAMP": ts,
+                "Content-Type": "application/json", "locale": "en-US",
+            }, data=body_str, timeout=10)
+            data = r.json()
+            if data.get("code") == "00000":
+                return True
+            print(f"  set_leverage error: {data.get('msg')}")
+            return False
         except Exception as e:
             print(f"  set_leverage: {e}"); return False
 
