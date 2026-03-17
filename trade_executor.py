@@ -560,10 +560,14 @@ class TradeExecutor:
         tp3       = sig.tp3
 
         try:
-            # Get real balance
-            balance = self.client.get_balance()
-            if balance < 10:
-                tg(f"⚠️ Insufficient balance: ${balance:.2f}")
+            # Use total equity for sizing (not available — that shrinks with open positions)
+            balance  = self.client.get_total_equity()
+            avail    = self.client.get_balance()
+            if balance < 5:
+                tg(f"⚠️ Insufficient equity: ${balance:.2f}")
+                return False
+            if avail < 2:
+                tg(f"⚠️ Insufficient available margin: ${avail:.2f}")
                 return False
 
             # Get market regime for adaptive sizing
@@ -920,22 +924,17 @@ class TradeExecutor:
         rr      = tp2_pct / sl_pct if sl_pct > 0 else 0
 
         return (
-            f"{'='*36}\n"
             f"{direction_emoji} <b>TRADE OPENED — {t.symbol}</b>\n"
-            f"{t.confidence}  ·  Score {t.score:.1f}  ·  {t.session}\n"
-            f"{'='*36}\n\n"
-            f"<b>Entry</b>     {_fp(t.entry_price)}\n"
-            f"<b>Direction</b> {t.direction}  ·  <b>{t.leverage}x</b> leverage\n"
-            f"<b>Size</b>      {t.size_total:.4g} {t.symbol.split('/')[0]}"
-            f"  (~${notional:,.0f})\n"
-            f"<b>Risk</b>      ${t.risk_usd:,.0f}\n\n"
-            f"<b>🛑 SL</b>    {_fp(t.sl)}  ({sl_pct:.2f}%)\n"
-            f"<b>TP1</b>    {_fp(t.tp1)}  (+{tp1_pct:.2f}%)  → 35%\n"
-            f"<b>TP2</b>    {_fp(t.tp2)}  (+{tp2_pct:.2f}%)  → 45%  "
-            f"R/R <b>{rr:.2f}x</b>\n"
-            f"<b>TP3</b>    {_fp(t.tp3)}  (+{tp3_pct:.2f}%)  → 20%  🚀\n\n"
-            f"<b>Wallet before:</b> ${balance:,.2f}\n"
-            f"<i>{_now()}</i>"
+            f"{t.confidence}  ·  Score {t.score:.1f}  ·  {t.session}\n\n"
+            f"<b>Entry</b>      {_fp(t.entry_price)}\n"
+            f"<b>Direction</b>  {t.direction}  ·  <b>{t.leverage}x</b>\n"
+            f"<b>Notional</b>   ~${notional:.2f}\n"
+            f"<b>Risk</b>       ${t.risk_usd:.2f}\n\n"
+            f"🛑 <b>SL</b>  {_fp(t.sl)}  ({sl_pct:.2f}%)\n"
+            f"✅ <b>TP1</b> {_fp(t.tp1)}  (+{tp1_pct:.2f}%)\n"
+            f"💰 <b>TP2</b> {_fp(t.tp2)}  (+{tp2_pct:.2f}%)  R/R {rr:.1f}x\n"
+            f"🚀 <b>TP3</b> {_fp(t.tp3)}  (+{tp3_pct:.2f}%)\n\n"
+            f"<b>Wallet:</b> ${balance:.2f}  |  <i>{_now()}</i>"
         )
 
     def _fmt_tp1(self, t: ActiveTrade, price: float, pnl: float) -> str:
