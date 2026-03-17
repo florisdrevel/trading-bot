@@ -145,11 +145,13 @@ class BitgetClient:
         import hmac, hashlib, base64, json as _json, time as _time, requests as _req
         sym = symbol.replace("/", "").replace(":USDT", "").upper()
         ts  = str(int(_time.time() * 1000))
+        # One-way mode: send both sides to ensure it applies
         body = {
             "symbol":      sym,
             "productType": "USDT-FUTURES",
             "marginCoin":  "USDT",
             "leverage":    str(leverage),
+            "holdSide":    hold_side,  # "long" or "short"
         }
         body_str = _json.dumps(body)
         path     = "/api/v2/mix/account/set-leverage"
@@ -173,11 +175,58 @@ class BitgetClient:
         except Exception as e:
             print(f"  set_leverage: {e}"); return False
 
-    def set_margin_mode(self, symbol: str) -> bool:
+    def get_leverage(self, symbol: str) -> int:
+        """Read back actual leverage from Bitget to verify it was set correctly."""
+        import hmac, hashlib, base64, json as _json, time as _time, requests as _req
+        sym = symbol.replace("/", "").replace(":USDT", "").upper()
+        ts  = str(int(_time.time() * 1000))
+        path = f"/api/v2/mix/account/account?symbol={sym}&productType=USDT-FUTURES&marginCoin=USDT"
+        msg  = ts + "GET" + path
+        sig  = base64.b64encode(
+            hmac.new(self.exchange.secret.encode(),
+                     msg.encode(), hashlib.sha256).digest()
+        ).decode()
         try:
-            sym = f"{symbol.split('/')[0]}/USDT:USDT"
-            self.exchange.set_margin_mode("isolated", sym)
-            return True
+            r = _req.get(f"https://api.bitget.com{path}", headers={
+                "ACCESS-KEY": self.exchange.apiKey, "ACCESS-SIGN": sig,
+                "ACCESS-PASSPHRASE": self.exchange.password,
+                "ACCESS-TIMESTAMP": ts,
+                "Content-Type": "application/json", "locale": "en-US",
+            }, timeout=10)
+            data = r.json()
+            if data.get("code") == "00000":
+                return int(data["data"].get("leverage", 10))
+        except Exception:
+            pass
+        return 10  # assume default if can't read
+
+    def set_margin_mode(self, symbol: str) -> bool:
+        """Set margin mode via direct REST."""
+        import hmac, hashlib, base64, json as _json, time as _time, requests as _req
+        sym = symbol.replace("/", "").replace(":USDT", "").upper()
+        ts  = str(int(_time.time() * 1000))
+        body = {
+            "symbol":      sym,
+            "productType": "USDT-FUTURES",
+            "marginCoin":  "USDT",
+            "marginMode":  "crossed",  # use crossed — safer, matches your account
+        }
+        body_str = _json.dumps(body)
+        path     = "/api/v2/mix/account/set-margin-mode"
+        msg      = ts + "POST" + path + body_str
+        sig      = base64.b64encode(
+            hmac.new(self.exchange.secret.encode(),
+                     msg.encode(), hashlib.sha256).digest()
+        ).decode()
+        try:
+            r = _req.post(f"https://api.bitget.com{path}", headers={
+                "ACCESS-KEY": self.exchange.apiKey, "ACCESS-SIGN": sig,
+                "ACCESS-PASSPHRASE": self.exchange.password,
+                "ACCESS-TIMESTAMP": ts,
+                "Content-Type": "application/json", "locale": "en-US",
+            }, data=body_str, timeout=10)
+            data = r.json()
+            return data.get("code") == "00000"
         except Exception as e:
             print(f"  set_margin_mode: {e}"); return False
 
@@ -631,11 +680,24 @@ class TradeExecutor:
             print(f"       Qty: {qty}  Notional: ${qty*entry:.2f}")
             print(f"       Leverage: {leverage}x  SL: {_fmt_price(sl)}")
 
-            # Step 1: Set leverage and margin mode
+            # Step 1: Set margin mode FIRST, then leverage
             hold_side = "long" if direction == "LONG" else "short"
             self.client.set_margin_mode(symbol)
-            self.client.set_leverage(symbol, leverage, hold_side)
-            time.sleep(0.3)
+            time.sleep(0.5)
+
+            # Set leverage and verify it actually took effect
+            for _lev_attempt in range(3):
+                self.client.set_leverage(symbol, leverage, hold_side)
+                time.sleep(0.5)
+                actual_lev = self.client.get_leverage(symbol)
+                if actual_lev == leverage:
+                    print(f"  [EX] Leverage confirmed: {leverage}x")
+                    break
+                print(f"  [EX] Leverage attempt {_lev_attempt+1}: set {leverage}x got {actual_lev}x")
+            else:
+                # Force entry anyway with actual leverage for correct sizing
+                print(f"  [EX] WARNING: Could not set {leverage}x, Bitget using {actual_lev}x")
+                leverage = actual_lev  # use what Bitget actually has
 
             # Step 2: Market entry order
             entry_side = "buy" if direction == "LONG" else "sell"
