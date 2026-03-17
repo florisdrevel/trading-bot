@@ -620,11 +620,35 @@ class TradeExecutor:
             time.sleep(1.5)
             actual_price = self._get_fill_price(symbol, order_id) or entry
 
-            # Step 3: Immediately place SL (reduce-only)
-            sl_oid = _client_oid("sl")
-            sl_order = self.client.place_sl_order(
-                symbol, qty, sl, hold_side, client_oid=sl_oid)
-            sl_order_id = sl_order.get("orderId", "") if sl_order else ""
+            # Step 3: Immediately place SL — retry up to 3 times
+            # If SL cannot be placed, close the trade immediately — never hold unprotected
+            sl_order_id = ""
+            sl_placed   = False
+            for _sl_attempt in range(3):
+                try:
+                    sl_oid   = _client_oid("sl")
+                    sl_order = self.client.place_sl_order(
+                        symbol, qty, sl, hold_side, client_oid=sl_oid)
+                    sl_order_id = sl_order.get("orderId", "") if sl_order else ""
+                    if sl_order_id:
+                        print(f"  [EX] SL placed: {sl_order_id}")
+                        sl_placed = True
+                        break
+                except Exception as _sl_e:
+                    print(f"  [EX] SL attempt {_sl_attempt+1} failed: {_sl_e}")
+                    time.sleep(0.5)
+
+            if not sl_placed:
+                # CRITICAL: Close position immediately if SL cannot be placed
+                print(f"  [EX] SL failed — closing position immediately")
+                try:
+                    self.client.close_position(symbol, hold_side)
+                except Exception:
+                    pass
+                tg(f"🚨 <b>TRADE CLOSED — SL could not be placed</b>\n"
+                   f"{symbol} {direction}\n"
+                   f"Position closed immediately to protect capital.")
+                return False
 
             # Step 4: Place TP1 (35% reduce-only limit)
             tp1_oid  = _client_oid("tp1")
