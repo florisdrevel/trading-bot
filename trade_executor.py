@@ -1082,14 +1082,8 @@ _TIERS = [
 ]
 
 def _calc_leverage(score: float, atr_pct: float) -> int:
-    lev_low, lev_norm, lev_high = 8, 5, 3
-    for min_s, _, ll, ln, lh in _TIERS:
-        if score >= min_s:
-            lev_low, lev_norm, lev_high = ll, ln, lh
-            break
-    if atr_pct < 1.0:   return lev_low
-    if atr_pct < 3.0:   return lev_norm
-    return lev_high
+    """Fixed 10x leverage — consistent and matches Bitget default."""
+    return 10
 
 
 # ══════════════════════════════════════════════════════
@@ -1209,4 +1203,3 @@ if __name__ == "__main__":
             print("\n  Connection OK ✅")
         except Exception as e:
             print(f"  Connection FAILED: {e}")
- 
