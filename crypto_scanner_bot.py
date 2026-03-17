@@ -1483,11 +1483,16 @@ class Scanner:
         over_risk, risk_msg = guard.check_open_risk()
         if over_risk:
             print(f"  ⚠️  Max open risk reached — suppressing new signals")
-            if (time.time() - self.last_heartbeat) > 1800:
+            # Send warning ONCE only — tracked by flag
+            if not getattr(self, '_risk_warned', False):
                 send_telegram(risk_msg)
+                self._risk_warned = True
             if time.time() - self.last_heartbeat > HEARTBEAT_EVERY:
                 self._heartbeat()
             return
+        else:
+            # Reset flag when risk clears
+            self._risk_warned = False
 
         # ── Send signals ────────────────────────────────────
         for i, sig in enumerate(new_alerts, 1):
