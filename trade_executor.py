@@ -50,7 +50,7 @@ MARGIN_MODE        = "isolated"       # isolated per trade — safest
 
 # Risk config — mirrors the scanner bot
 RISK_PCT           = 0.01             # 1% account per base signal
-MAX_OPEN_POSITIONS = 3                # 3 concurrent, each risking 1% independently
+MAX_OPEN_POSITIONS = 5                # 5 concurrent, each risking 1% = 5% max wallet loss
 DAILY_LOSS_LIMIT   = 0.05             # 5% daily loss → halt
 MAX_LEVERAGE       = 20
 
@@ -556,6 +556,8 @@ class TradeExecutor:
         self._lock        = threading.Lock()
         self._monitor_thread = None
         self._running     = False
+        # Sync active_trades with actual Bitget positions on startup
+        self._sync_from_bitget()
 
     def start(self):
         """Start the position monitor thread."""
@@ -592,6 +594,48 @@ class TradeExecutor:
         deposit_monitor.stop()
 
     # ── Signal intake ──────────────────────────────────────────
+    def _sync_from_bitget(self):
+        """On startup, rebuild active_trades from actual Bitget open positions.
+        Prevents stale in-memory state after a redeploy."""
+        if not BITGET_API_KEY:
+            return
+        try:
+            positions = self.client.get_positions()
+            for p in positions:
+                sym  = p.get("symbol", "")   # e.g. "XRP/USDT:USDT"
+                norm = sym.split(":")[0]      # "XRP/USDT"
+                side = p.get("side", "long")
+                direction = "LONG" if side == "long" else "SHORT"
+                entry = float(p.get("entryPrice") or p.get("info", {}).get("openPriceAvg") or 0)
+                size  = float(p.get("contracts") or 0)
+                if size > 0 and norm not in self.active_trades:
+                    # Rebuild minimal ActiveTrade so executor knows position exists
+                    trade = ActiveTrade(
+                        symbol      = norm,
+                        direction   = direction,
+                        entry_price = entry,
+                        size_total  = size,
+                        sl          = 0.0,
+                        tp1         = 0.0,
+                        tp2         = 0.0,
+                        tp3         = 0.0,
+                        leverage    = int(p.get("leverage") or 10),
+                        risk_usd    = 0.0,
+                        score       = 0.0,
+                        session     = "RECOVERED",
+                        confidence  = "recovered",
+                        entry_equity= self.client.get_total_equity(),
+                    )
+                    self.active_trades[norm] = trade
+                    EXECUTOR_OPEN_SYMBOLS.add(norm)
+                    print(f"  [SYNC] Recovered position: {norm} {direction} size={size}")
+            if positions:
+                print(f"  [SYNC] Recovered {len(positions)} open position(s) from Bitget")
+            else:
+                print(f"  [SYNC] No open positions on Bitget — starting clean")
+        except Exception as e:
+            print(f"  [SYNC] Startup sync error: {e}")
+
     def on_signal(self, sig) -> bool:
         """
         Called by the scanner when a signal fires.
@@ -650,16 +694,11 @@ class TradeExecutor:
             regime = getattr(sig, "regime", "RANGING")
             score  = getattr(sig, "score", 5.5)
 
-            # Conviction-based risk sizing
-            # Higher quality signals earn slightly more size
-            if   score >= 8.5: conv_risk = 0.015   # APEX  — 1.5%
-            elif score >= 7.0: conv_risk = 0.0125  # ELITE — 1.25%
-            elif score >= 5.5: conv_risk = 0.010   # HIGH  — 1.0%
-            else:              conv_risk = 0.0075  # BASE  — 0.75%
-
-            # Halve size in volatile regime
+            # Fixed 1% risk per trade — SL hit = exactly 1% wallet loss
+            # 5 trades open simultaneously = max 5% wallet at risk
+            conv_risk = 0.01
             if regime == "VOLATILE":
-                conv_risk *= 0.5
+                conv_risk = 0.005  # halve in volatile conditions
 
             risk_usd = balance * conv_risk
             sl_dist  = abs(entry - sl) / entry
