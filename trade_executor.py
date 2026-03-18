@@ -177,9 +177,14 @@ class BitgetClient:
         return float(data.get("available", 0))
 
     def get_total_equity(self) -> float:
-        data = self._request("GET", "/api/v2/mix/account/account",
-                             params={"productType": PRODUCT_TYPE, "marginCoin": MARGIN_COIN})
-        return float(data.get("usdtEquity", 0))
+        # Use /api/v2/mix/account/accounts (plural) — returns all margin coins
+        data = self._request("GET", "/api/v2/mix/account/accounts",
+                             params={"productType": PRODUCT_TYPE})
+        if isinstance(data, list):
+            for acct in data:
+                if acct.get("marginCoin", "").upper() == "USDT":
+                    return float(acct.get("usdtEquity", 0) or acct.get("equity", 0))
+        return float(data.get("usdtEquity", 0) if isinstance(data, dict) else 0)
 
     def get_positions(self, symbol: str = None) -> list:
         params = {"productType": PRODUCT_TYPE, "marginCoin": MARGIN_COIN}
