@@ -628,6 +628,7 @@ class TradeExecutor:
     def _open_trade(self, sig) -> bool:
         symbol    = sig.symbol
         direction = sig.direction
+        print(f"  [EX] _open_trade called: {symbol} {direction}")
         entry     = sig.entry
         sl        = sig.sl
         tp1       = sig.tp1
