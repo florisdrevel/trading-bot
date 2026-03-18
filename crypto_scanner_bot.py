@@ -1560,25 +1560,31 @@ class Scanner:
             import os as _os4
             if _os4.getenv("BITGET_API_KEY"):
                 try:
-                    # Get symbols actually open on Bitget
+                    # Get symbols actually open on Bitget via ccxt
+                    # ccxt returns: symbol="XRP/USDT:USDT", contracts=8.0
+                    raw_positions = _trade_executor.client.get_positions()
                     open_on_bitget = set()
-                    for p in _trade_executor.client.get_positions():
-                        if float(p.get("total", 0)) > 0:
-                            raw = p["symbol"]  # e.g. "XRPUSDT"
-                            # Normalize to "XRP/USDT" format
-                            base = raw.replace("USDT", "")
-                            open_on_bitget.add(f"{base}/USDT")
+                    for p in raw_positions:
+                        # ccxt field is "contracts" not "total"
+                        qty = float(p.get("contracts") or p.get("contractSize") or 0)
+                        if qty > 0:
+                            # ccxt symbol: "XRP/USDT:USDT" -> normalize to "XRP/USDT"
+                            sym_raw = p.get("symbol", "")
+                            sym_norm = sym_raw.split(":")[0]  # "XRP/USDT"
+                            open_on_bitget.add(sym_norm)
 
-                    # Clear guard entries for positions no longer on Bitget
+                    print(f"  [SYNC] Bitget open: {open_on_bitget or 'none'}")
+                    print(f"  [SYNC] Guard open:  {set(guard.open_trades.keys()) or 'none'}")
+
+                    # Clear guard entries not on Bitget
                     for s in list(guard.open_trades.keys()):
                         if s not in open_on_bitget:
                             guard.remove_trade(s)
-                            print(f"  [SYNC] Removed from guard (not on Bitget): {s}")
+                            print(f"  [SYNC] Cleared: {s}")
 
                     # If Bitget has no positions, clear everything
                     if not open_on_bitget:
                         guard.open_trades.clear()
-                        print(f"  [SYNC] No open positions on Bitget — guard cleared")
 
                 except Exception as _sync_e:
                     print(f"  [SYNC] Error: {_sync_e}")
@@ -1626,14 +1632,16 @@ class Scanner:
                 import os as _os
                 if _os.getenv("BITGET_API_KEY"):
                     try:
+                        print(f"  [EX] Calling on_signal for {sig.symbol}")
                         _executed = _trade_executor.on_signal(sig)
                         if _executed:
                             print(f"  [EX] Trade auto-executed: {sig.symbol}")
                         else:
                             print(f"  [EX] Trade skipped: {sig.symbol}")
+                            send_telegram(f"⏭ {sig.symbol} signal fired but trade skipped — check Railway logs")
                     except Exception as _ex:
                         print(f"  [EX] Executor error: {_ex}")
-                        send_telegram(f"⚠️ Executor error on {sig.symbol}: {_ex}")
+                        send_telegram(f"⚠️ Executor error on {sig.symbol}:\n{_ex}")
             # Register as open trade (auto-expires after 48h via cleanup)
             guard.add_trade(sig.symbol, RISK_PER_TRADE * 100, sig.direction)  # 1% per trade
             time.sleep(0.35)
