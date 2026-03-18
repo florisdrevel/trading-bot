@@ -600,7 +600,8 @@ class TradeExecutor:
         with self._lock:
             # Guard 1: check concurrent position limit
             if len(self.active_trades) >= MAX_OPEN_POSITIONS:
-                print(f"  [EX] Skipping {sig.symbol} — max positions reached ({MAX_OPEN_POSITIONS})")
+                print(f"  [EX] Skipping {sig.symbol} — max {MAX_OPEN_POSITIONS} positions")
+                tg(f"⏭ {sig.symbol} skipped — max positions open")
                 return False
             # Don't open same symbol twice
             if any(t.symbol == sig.symbol for t in self.active_trades.values()):
@@ -618,6 +619,7 @@ class TradeExecutor:
             # Guard 3: no credentials
             if not BITGET_API_KEY:
                 print("  [EX] No Bitget credentials — signal only mode")
+                tg(f"⚠️ No API key — {sig.symbol} signal only, no execution")
                 return False
 
         return self._open_trade(sig)
