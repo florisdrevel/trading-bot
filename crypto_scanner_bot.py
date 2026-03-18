@@ -55,6 +55,14 @@ MIN_TRADES       = 1_000      # Min 24h trade count — real liquidity check
 
 # ── Signal quality gates ──
 MIN_SCORE        = 5.5        # Quality floor — high conviction signals only
+
+# Correlation groups — max 1 open position per group at a time
+CORR_GROUPS = [
+    {"BTC", "ETH", "BNB", "SOL", "AVAX", "ARB", "OP", "MATIC"},   # large cap L1/L2
+    {"DOGE", "SHIB", "PEPE", "BONK", "FLOKI", "WIF", "TRUMP"},     # meme coins
+    {"LINK", "UNI", "AAVE", "CRV", "MKR", "ENA"},                  # DeFi
+    {"FET", "RENDER", "TAO", "WLD", "NEAR"},                        # AI tokens
+]
 MIN_RR           = 1.8        # Risk/reward minimum
 
 # ── HTF cache — 4h/1d data doesn't change fast, no need to re-fetch every cycle ──
@@ -908,12 +916,35 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     if confirms < MIN_CONFIRMATIONS:
         return None
 
+    # Night session gate: 00:00-06:00 UTC → only score ≥ 7.0
+    from datetime import datetime, timezone as _tz
+    _hour = datetime.now(_tz.utc).hour
+    if 0 <= _hour < 6 and score < 7.0:
+        return None
+
     # ── HTF Bias filter — only trade WITH the daily trend ────────
     htf_bias, bias_reason = get_htf_bias()
     if htf_bias == "SHORT" and direction == "LONG":
         return None
     if htf_bias == "LONG"  and direction == "SHORT":
         return None
+
+    # ── Trend quality: reject extended / chasing entries ────────
+    try:
+        high_30      = float(df1d["High"].tail(30).max())
+        low_30       = float(df1d["Low"].tail(30).min())
+        rng_30       = high_30 - low_30
+        if rng_30 > 0:
+            pos_in_range = (price - low_30) / rng_30   # 0=bottom, 1=top
+            adx_now      = float(df1h["ADX"].iloc[-1]) if "ADX" in df1h.columns else 25
+            adx_prev     = float(df1h["ADX"].iloc[-4]) if "ADX" in df1h.columns else 25
+            adx_rising   = adx_now > adx_prev + 1.0
+            if direction == "LONG"  and pos_in_range > 0.88 and not adx_rising:
+                return None   # price near 30d high and ADX not expanding — extended
+            if direction == "SHORT" and pos_in_range < 0.12 and not adx_rising:
+                return None   # price near 30d low and ADX not expanding — oversold
+    except Exception:
+        pass
     if htf_bias != "NEUTRAL":
         reasons.append(f"HTF {htf_bias} bias confirmed")
 
@@ -996,6 +1027,32 @@ def pre_filter(ticker: dict) -> tuple:
     return True, "ok"
 
 
+def _fractal_highs(df: "pd.DataFrame", n: int = 2) -> list:
+    """
+    Return list of fractal high prices from df.
+    A fractal high at index i: df.High[i] > all of df.High[i-n:i] and df.High[i+1:i+n+1]
+    Uses last 100 candles only for performance.
+    """
+    highs = []
+    data  = df["High"].values[-100:]
+    for i in range(n, len(data) - n):
+        if all(data[i] > data[i-j] for j in range(1, n+1)) and            all(data[i] > data[i+j] for j in range(1, n+1)):
+            highs.append(float(data[i]))
+    return sorted(set(highs))
+
+def _fractal_lows(df: "pd.DataFrame", n: int = 2) -> list:
+    """
+    Return list of fractal low prices from df.
+    A fractal low at index i: df.Low[i] < all of df.Low[i-n:i] and df.Low[i+1:i+n+1]
+    """
+    lows = []
+    data = df["Low"].values[-100:]
+    for i in range(n, len(data) - n):
+        if all(data[i] < data[i-j] for j in range(1, n+1)) and            all(data[i] < data[i+j] for j in range(1, n+1)):
+            lows.append(float(data[i]))
+    return sorted(set(lows))
+
+
 def analyse_one(sym: str, ticker: dict) -> Optional["SignalResult"]:
     """
     Full pipeline for one symbol.
@@ -1006,6 +1063,10 @@ def analyse_one(sym: str, ticker: dict) -> Optional["SignalResult"]:
         return None  # pre_filter blocked
 
     session_name, session_mult = get_session()
+
+    # ── Late-night session gate ──────────────────────────────
+    # Between 00:00–06:00 UTC (dead zone), only ELITE signals (≥7.0) allowed
+    # This avoids low-liquidity noise trades while you sleep
 
     df1h = fetch_ohlcv(sym, "1h", 200)
     if df1h is None:
@@ -1061,33 +1122,33 @@ def analyse_one(sym: str, ticker: dict) -> Optional["SignalResult"]:
         result.score = round(min(result.score + sweep_bonus + ob_bonus, 10.0), 2)
 
         # ── Structure-anchored TPs ────────────────────────────────
-        # Priority: 1) Swing high/low  2) FVG midpoint  3) ATR fallback
-        recent_highs = df1h["High"].rolling(5).max().dropna()
-        recent_lows  = df1h["Low"].rolling(5).min().dropna()
+        # Priority: 1) Fractal swing high/low  2) FVG midpoint  3) ATR fallback
+        swing_highs = _fractal_highs(df1h, n=2)  # proper fractal detection
+        swing_lows  = _fractal_lows(df1h,  n=2)
+        risk        = abs(result.entry - result.sl)
 
-        if result.direction == "LONG":
-            # Find nearest swing high ABOVE entry as TP target
-            swing_targets = sorted([h for h in recent_highs.values
-                                    if h > result.entry * 1.005],)
-            if swing_targets:
-                swing_tp = swing_targets[0]  # nearest resistance
-                risk     = abs(result.entry - result.sl)
-                rr_swing = (swing_tp - result.entry) / risk if risk > 0 else 0
-                # Only use swing if it gives at least 1.5R (better than random)
-                if rr_swing >= 1.5:
-                    result.tp2 = round(swing_tp, 8)
-                    result.reasons.append(f"🎯 TP = swing resistance")
-        else:
-            # Find nearest swing low BELOW entry for shorts
-            swing_targets = sorted([l for l in recent_lows.values
-                                    if l < result.entry * 0.995], reverse=True)
-            if swing_targets:
-                swing_tp = swing_targets[0]  # nearest support
-                risk     = abs(result.entry - result.sl)
-                rr_swing = (result.entry - swing_tp) / risk if risk > 0 else 0
-                if rr_swing >= 1.5:
-                    result.tp2 = round(swing_tp, 8)
-                    result.reasons.append(f"🎯 TP = swing support")
+        if result.direction == "LONG" and swing_highs:
+            # Nearest fractal high ABOVE entry with min 1.5R
+            candidates = sorted([h for h in swing_highs if h > result.entry * 1.003])
+            for sh in candidates:
+                rr = (sh - result.entry) / risk if risk > 0 else 0
+                if rr >= 1.5:
+                    result.tp2 = round(sh, 8)
+                    result.tp3 = round(sh * 1.015, 8)  # TP3 = 1.5% beyond swing
+                    result.reasons.append("🎯 TP = fractal resistance")
+                    break
+
+        elif result.direction == "SHORT" and swing_lows:
+            # Nearest fractal low BELOW entry with min 1.5R
+            candidates = sorted([l for l in swing_lows if l < result.entry * 0.997],
+                                 reverse=True)
+            for sl_sw in candidates:
+                rr = (result.entry - sl_sw) / risk if risk > 0 else 0
+                if rr >= 1.5:
+                    result.tp2 = round(sl_sw, 8)
+                    result.tp3 = round(sl_sw * 0.985, 8)
+                    result.reasons.append("🎯 TP = fractal support")
+                    break
 
         # FVG refinement on top of swing target
         tp2_fvg, tp3_fvg = get_fvg_tp(
@@ -1539,10 +1600,24 @@ class Scanner:
         # ── Send signals ────────────────────────────────────
         for i, sig in enumerate(new_alerts, 1):
             pos = calc_position(sig)
+            base = sig.symbol.split("/")[0]
+
             # Guard 4: Per-signal — check adding this trade won't breach open risk
             projected_risk = guard.open_risk_pct() + pos["risk_pct"]
             if projected_risk > MAX_OPEN_RISK_PCT * 100 * 1.5:
                 print(f"  ⚠️  {sig.symbol} skipped — would breach open risk cap")
+                continue
+
+            # Guard 5: Correlation filter — max 1 per correlated group
+            open_bases = {s.split("/")[0] for s in guard.open_trades.keys()}
+            corr_blocked = False
+            for grp in CORR_GROUPS:
+                if base in grp and grp & open_bases:
+                    already = grp & open_bases
+                    print(f"  ⚠️  {sig.symbol} skipped — correlated with open {already}")
+                    corr_blocked = True
+                    break
+            if corr_blocked:
                 continue
             send_telegram(format_signal_msg(sig, i, len(new_alerts)))
             self._mark(sig.symbol, sig.direction)
