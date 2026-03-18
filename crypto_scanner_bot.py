@@ -57,7 +57,7 @@ MAX_PRICE_CHANGE = 25.0       # Ignore pumped/rugged coins already >25%
 MIN_TRADES       = 1_000      # Min 24h trade count — real liquidity check
 
 # ── Signal quality gates ──
-MIN_SCORE        = 5.5        # Quality floor        # Quality floor — high conviction signals only
+MIN_SCORE        = 5.5        # Quality floor — high conviction signals only
 
 # Correlation groups — max 1 open position per group at a time
 CORR_GROUPS = [
@@ -932,7 +932,22 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     if htf_bias == "LONG"  and direction == "SHORT":
         return None
 
-        # ── Trend quality filter: disabled ──────────────
+        # ── Trend quality: reject extended / chasing entries ────────
+    try:
+        high_30      = float(df1d["High"].tail(30).max())
+        low_30       = float(df1d["Low"].tail(30).min())
+        rng_30       = high_30 - low_30
+        if rng_30 > 0:
+            pos_in_range = (price - low_30) / rng_30   # 0=bottom, 1=top
+            adx_now      = float(df1h["ADX"].iloc[-1]) if "ADX" in df1h.columns else 25
+            adx_prev     = float(df1h["ADX"].iloc[-4]) if "ADX" in df1h.columns else 25
+            adx_rising   = adx_now > adx_prev + 1.0
+            if direction == "LONG"  and pos_in_range > 0.88 and not adx_rising:
+                return None   # price near 30d high and ADX not expanding — extended
+            if direction == "SHORT" and pos_in_range < 0.12 and not adx_rising:
+                return None   # price near 30d low and ADX not expanding — oversold
+    except Exception:
+        pass
 
     # ── Market Regime — adapt TP3 and risk to conditions ──────
     regime, adx, atr_mult, regime_reason = get_market_regime()
@@ -1655,7 +1670,8 @@ class Scanner:
                 try:
                     _eq = _trade_executor.client.get_total_equity()
                     _wallet_str = f"\n\n💼 <b>Wallet: ${_eq:,.2f} USDT</b>"
-                except Exception:
+                except Exception as _we:
+                    print(f"  [WALLET] Error: {_we}")
                     _wallet_str = "\n\n💼 Wallet: connecting..."
 
         send_telegram(
