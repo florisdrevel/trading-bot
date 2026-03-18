@@ -746,6 +746,7 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
       Gate 2 — Confirmation     (momentum/volume/pattern indicators)
     Signal fires when: total_score >= MIN_SCORE AND confirmations >= MIN_CONFIRMATIONS
     """
+    global _FILTER_COUNTS
     r1  = df1h.iloc[-1]
     r4  = df4h.iloc[-1]
     rd  = df1d.iloc[-1]
@@ -1054,6 +1055,7 @@ def analyse_one(sym: str, ticker: dict) -> Optional["SignalResult"]:
     Full pipeline for one symbol.
     Layers: pre-filter → session mult → indicators → SMC (FVG/sweep/OB)
     """
+    global _FILTER_COUNTS
     passes, reason = pre_filter(ticker)
     if not passes:
         return None  # pre_filter blocked
