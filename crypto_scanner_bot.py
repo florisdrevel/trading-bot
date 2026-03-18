@@ -33,7 +33,7 @@ load_dotenv(find_dotenv(), override=True)
 # Import the executor — if Bitget keys are set it executes trades,
 # if not it runs in signal-only mode (no change to existing behaviour)
 try:
-    from trade_executor import executor as _trade_executor
+    from trade_executor import executor as _trade_executor, MAX_OPEN_POSITIONS
     _EXECUTOR_AVAILABLE = True
 except ImportError:
     _trade_executor     = None
@@ -1719,4 +1719,3 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\nBot stopped.")
         send_telegram("🛑 <b>Scanner stopped by user.</b>")
- 
