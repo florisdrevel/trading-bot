@@ -663,22 +663,22 @@ class TradeExecutor:
             # Notional and quantity
             # Cap notional: never exceed 3x wallet regardless of leverage
             # This prevents tiny SL distances from creating huge positions
-            # Cap notional so margin used never exceeds 2% of wallet
-            # This guarantees true 1% risk even with very tight SLs
-            max_margin   = balance * 0.02              # max 2% of wallet as margin
-            max_notional = max_margin * leverage        # notional = margin * leverage
+            # Position sizing: risk_usd / sl_dist = correct notional
+            # Cap at 3% of wallet margin to prevent oversizing on tight SLs
+            max_margin   = balance * 0.03
+            max_notional = max_margin * leverage
             notional     = min(risk_usd / sl_dist, max_notional)
+            # Bitget minimum order = $5 notional — ensure we meet it
+            notional     = max(notional, 5.5)
             sym_info = self.client.get_symbol_info(symbol)
             min_size = float(sym_info.get("minTradeNum", 0.001))
             size_precision = int(sym_info.get("volumePlace", 3))
             qty = max(round(notional / entry, size_precision), min_size)
 
-            # Check minimum notional — skip if trade is too small for exchange
-            min_notional = min_size * entry
-            if qty * entry < min_notional * 1.1:
-                tg(f"⚠️ {symbol} skipped — position too small "
-                   f"(${qty*entry:.2f} < min ${min_notional:.2f}). "
-                   f"Deposit more funds to trade this coin.")
+            # Bitget minimum order = 5 USDT notional
+            BITGET_MIN_NOTIONAL = 6.0  # slightly above 5 to avoid edge cases
+            if qty * entry < BITGET_MIN_NOTIONAL:
+                print(f"  [EX] {symbol} skipped — notional ${qty*entry:.2f} < ${BITGET_MIN_NOTIONAL} min")
                 return False
 
             print(f"\n  [EX] Opening {direction} {symbol}")
