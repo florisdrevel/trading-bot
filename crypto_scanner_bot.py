@@ -1465,20 +1465,33 @@ class Scanner:
             print(f"  ✅ News window cleared — signals resuming")
 
         # Guard 3: Open risk check
-        # Sync guard with executor's actual open positions
+        # Sync guard with ACTUAL Bitget positions (source of truth)
         if _EXECUTOR_AVAILABLE and _trade_executor is not None:
             import os as _os4
             if _os4.getenv("BITGET_API_KEY"):
                 try:
-                    from trade_executor import EXECUTOR_OPEN_SYMBOLS
-                    # Remove any positions the executor has already closed
-                    stale_guard = [s for s in list(guard.open_trades.keys())
-                                   if s not in EXECUTOR_OPEN_SYMBOLS]
-                    for s in stale_guard:
-                        guard.remove_trade(s)
-                        print(f"  [SYNC] Cleared closed position from guard: {s}")
-                except Exception:
-                    pass
+                    # Get symbols actually open on Bitget
+                    open_on_bitget = set()
+                    for p in _trade_executor.client.get_positions():
+                        if float(p.get("total", 0)) > 0:
+                            raw = p["symbol"]  # e.g. "XRPUSDT"
+                            # Normalize to "XRP/USDT" format
+                            base = raw.replace("USDT", "")
+                            open_on_bitget.add(f"{base}/USDT")
+
+                    # Clear guard entries for positions no longer on Bitget
+                    for s in list(guard.open_trades.keys()):
+                        if s not in open_on_bitget:
+                            guard.remove_trade(s)
+                            print(f"  [SYNC] Removed from guard (not on Bitget): {s}")
+
+                    # If Bitget has no positions, clear everything
+                    if not open_on_bitget:
+                        guard.open_trades.clear()
+                        print(f"  [SYNC] No open positions on Bitget — guard cleared")
+
+                except Exception as _sync_e:
+                    print(f"  [SYNC] Error: {_sync_e}")
 
         over_risk, risk_msg = guard.check_open_risk()
         if over_risk:
