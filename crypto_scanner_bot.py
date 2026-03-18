@@ -922,10 +922,10 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
         _FILTER_COUNTS["low_confirms"] = _FILTER_COUNTS.get("low_confirms", 0) + 1
         return None
 
-    # Night session gate: 00:00-06:00 UTC → only score ≥ 7.0
+    # Night session gate: 00:00-06:00 UTC → only score ≥ 6.5
     from datetime import datetime, timezone as _tz
     _hour = datetime.now(_tz.utc).hour
-    if 0 <= _hour < 6 and score < 7.0:
+    if 0 <= _hour < 6 and score < 6.5:
         _FILTER_COUNTS["night_gate"] = _FILTER_COUNTS.get("night_gate", 0) + 1
         return None
 
@@ -938,24 +938,9 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
         _FILTER_COUNTS["htf_bias"] = _FILTER_COUNTS.get("htf_bias", 0) + 1
         return None
 
-    # ── Trend quality: reject extended / chasing entries ────────
-    try:
-        high_30      = float(df1d["High"].tail(30).max())
-        low_30       = float(df1d["Low"].tail(30).min())
-        rng_30       = high_30 - low_30
-        if rng_30 > 0:
-            pos_in_range = (price - low_30) / rng_30   # 0=bottom, 1=top
-            adx_now      = float(df1h["ADX"].iloc[-1]) if "ADX" in df1h.columns else 25
-            adx_prev     = float(df1h["ADX"].iloc[-4]) if "ADX" in df1h.columns else 25
-            adx_rising   = adx_now > adx_prev + 1.0
-            if direction == "LONG"  and pos_in_range > 0.88 and not adx_rising:
-                _FILTER_COUNTS["extended"] = _FILTER_COUNTS.get("extended", 0) + 1
-                return None
-            if direction == "SHORT" and pos_in_range < 0.12 and not adx_rising:
-                _FILTER_COUNTS["oversold"] = _FILTER_COUNTS.get("oversold", 0) + 1
-                return None
-    except Exception:
-        pass
+    # ── Trend quality filter disabled — was blocking all signals ──
+    # Will re-enable once scoring is calibrated
+    pass
     if htf_bias != "NEUTRAL":
         reasons.append(f"HTF {htf_bias} bias confirmed")
 
