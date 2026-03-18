@@ -964,7 +964,7 @@ class TradeExecutor:
         tg(self._fmt_tp1(trade, current_price, partial_pnl))
 
     def _handle_tp2(self, trade: ActiveTrade, pos: dict):
-        """TP2 hit (35% closed): move SL to TP1 level — runner flies free."""
+        """TP2 hit: cancel fixed SL, activate native Bitget trailing stop on runner."""
         print(f"  [EX] TP2 hit on {trade.symbol}")
         trade.tp2_hit = True
 
@@ -972,9 +972,81 @@ class TradeExecutor:
         partial_pnl   = self._calc_partial_pnl(trade, current_price, trade.size_tp2)
         trade.realised_pnl += partial_pnl
 
-        # Move SL to TP1 level — locked in profit, runner targeting TP3
-        self._move_sl(trade, trade.tp1, "TP2 hit → SL to TP1")
+        # Cancel fixed SL, activate trailing stop (2% trail) — let it fly
+        try:
+            self.client.cancel_tpsl_orders(trade.symbol)
+            time.sleep(0.3)
+            self._place_trailing_stop(trade, current_price, trail_pct=2.0)
+        except Exception as e:
+            print(f"  [EX] Trailing stop failed: {e} — falling back to fixed SL at TP1")
+            self._move_sl(trade, trade.tp1, "TP2 hit → SL to TP1 (fallback)")
+
         tg(self._fmt_tp2(trade, current_price, partial_pnl))
+
+    def _place_trailing_stop(self, trade: ActiveTrade, current_price: float, trail_pct: float = 2.0):
+        """
+        Place Bitget native trailing stop using planType=moving_plan.
+        callbackRatio = trail_pct / 100 (e.g. 2.0% → "0.02")
+        The trailing stop follows price up (for longs) or down (for shorts)
+        and triggers when price pulls back by trail_pct%.
+        """
+        import hmac as _h, hashlib as _hs, base64 as _b64
+        import json as _json, requests as _req, time as _time
+        sym  = trade.symbol.replace("/","").replace(":USDT","").upper()
+        hs   = "buy" if trade.direction == "LONG" else "sell"
+        ts   = str(int(_time.time() * 1000))
+
+        # Get remaining position size
+        try:
+            pos_info = self.client.get_position(trade.symbol)
+            rem_size = float(pos_info.get("contracts", trade.size_total) or trade.size_total) if pos_info else trade.size_total
+        except Exception:
+            rem_size = trade.size_total * TP3_CLOSE_PCT  # estimate runner size
+
+        # Format size
+        try:
+            from math import log10, floor
+            markets  = self.client.exchange.load_markets()
+            mkey     = f"{trade.symbol.split('/')[0]}/USDT:USDT"
+            amt_tick = float(markets.get(mkey, {}).get("precision", {}).get("amount", 1) or 1)
+            sp       = max(0, -int(floor(log10(amt_tick)))) if amt_tick < 1 else 0
+            size_str = f"{rem_size:.{sp}f}"
+        except Exception:
+            size_str = str(int(rem_size))
+
+        body = {
+            "symbol":        sym,
+            "productType":   "USDT-FUTURES",
+            "marginCoin":    "USDT",
+            "planType":      "moving_plan",       # Bitget native trailing stop
+            "triggerPrice":  f"{current_price:.4f}",
+            "triggerType":   "mark_price",
+            "callbackRatio": f"{trail_pct/100:.3f}",  # e.g. "0.020" for 2%
+            "holdSide":      hs,
+            "size":          size_str,
+        }
+        body_str = _json.dumps(body)
+        path = "/api/v2/mix/order/place-tpsl-order"
+        msg  = ts + "POST" + path + body_str
+        sig  = _b64.b64encode(
+            _h.new(self.client.exchange.secret.encode(),
+                   msg.encode(), _hs.sha256).digest()
+        ).decode()
+        r = _req.post(f"https://api.bitget.com{path}", headers={
+            "ACCESS-KEY": self.client.exchange.apiKey,
+            "ACCESS-SIGN": sig,
+            "ACCESS-PASSPHRASE": self.client.exchange.password,
+            "ACCESS-TIMESTAMP": ts,
+            "Content-Type": "application/json", "locale": "en-US",
+        }, data=body_str, timeout=10)
+        data = r.json()
+        if data.get("code") == "00000":
+            print(f"  [EX] Trailing stop placed: {trail_pct}% trail on {sym}")
+            tg(f"🚀 <b>Runner active</b> — {trade.symbol}\n"
+               f"Trailing stop: <b>{trail_pct}%</b> trail\n"
+               f"Follows price — locks in gains as it moves!")
+        else:
+            raise Exception(f"Bitget trailing stop error {data.get('code')}: {data.get('msg')}")
 
     def _handle_close(self, trade: ActiveTrade):
         """Position fully closed — send final report."""
