@@ -748,19 +748,10 @@ class TradeExecutor:
             self.client.set_margin_mode(symbol)
             time.sleep(0.5)
 
-            # Set leverage and verify it actually took effect
-            for _lev_attempt in range(3):
-                self.client.set_leverage(symbol, leverage, hold_side)
-                time.sleep(0.5)
-                actual_lev = self.client.get_leverage(symbol)
-                if actual_lev == leverage:
-                    print(f"  [EX] Leverage confirmed: {leverage}x")
-                    break
-                print(f"  [EX] Leverage attempt {_lev_attempt+1}: set {leverage}x got {actual_lev}x")
-            else:
-                # Force entry anyway with actual leverage for correct sizing
-                print(f"  [EX] WARNING: Could not set {leverage}x, Bitget using {actual_lev}x")
-                leverage = actual_lev  # use what Bitget actually has
+            # Set leverage — just set it, don't waste time verifying
+            # After entry, we read actual leverage from the position itself
+            self.client.set_leverage(symbol, leverage, hold_side)
+            time.sleep(0.3)
 
             # Step 2: Market entry order
             entry_side = "buy" if direction == "LONG" else "sell"
@@ -772,6 +763,20 @@ class TradeExecutor:
             # Wait for fill and get actual fill price
             time.sleep(1.5)
             actual_price = self._get_fill_price(symbol, order_id) or entry
+
+            # Read actual leverage from the opened position — source of truth
+            try:
+                pos_info = self.client.get_position(symbol)
+                if pos_info:
+                    pos_lev = int(
+                        pos_info.get("info", {}).get("leverage") or
+                        pos_info.get("leverage") or leverage
+                    )
+                    if pos_lev != leverage:
+                        print(f"  [EX] Leverage corrected {leverage}x → {pos_lev}x")
+                    leverage = pos_lev
+            except Exception:
+                pass
 
             # Step 3: Immediately place SL — retry up to 3 times
             # If SL cannot be placed, close the trade immediately — never hold unprotected
