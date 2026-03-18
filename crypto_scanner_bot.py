@@ -33,14 +33,11 @@ load_dotenv(find_dotenv(), override=True)
 # Import the executor — if Bitget keys are set it executes trades,
 # if not it runs in signal-only mode (no change to existing behaviour)
 try:
-    from trade_executor import executor as _trade_executor, MAX_OPEN_POSITIONS
+    from trade_executor import executor as _trade_executor
     _EXECUTOR_AVAILABLE = True
-    print("  [EX] Executor loaded ✅")
-except Exception as _ex_import_err:
+except ImportError:
     _trade_executor     = None
     _EXECUTOR_AVAILABLE = False
-    MAX_OPEN_POSITIONS  = 5  # fallback value
-    print(f"  [EX] Executor not available: {_ex_import_err}")
 
 # ──────────────────────────────────────────────
 #  ⚙️  CONFIGURATION
@@ -898,7 +895,7 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     # ════════════════════════════════════════════
     # DECIDE DIRECTION + APPLY GATES
     # ════════════════════════════════════════════
-    TRUE_MAX_PTS = 11.9   # actual max achievable points
+    TRUE_MAX_PTS = 13.0   # updated true max with new weights
     MIN_CONFIRMATIONS = 2  # need at least 2 confirmation indicators to agree
 
     if long_pts >= short_pts:
@@ -919,10 +916,10 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     if confirms < MIN_CONFIRMATIONS:
         return None
 
-    # Night session gate: 00:00-06:00 UTC → only score ≥ 6.5
+    # Night session gate: 00:00-06:00 UTC → only score ≥ 7.0
     from datetime import datetime, timezone as _tz
     _hour = datetime.now(_tz.utc).hour
-    if 0 <= _hour < 6 and score < 6.5:
+    if 0 <= _hour < 6 and score < 7.0:
         return None
 
     # ── HTF Bias filter — only trade WITH the daily trend ────────
@@ -932,7 +929,7 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     if htf_bias == "LONG"  and direction == "SHORT":
         return None
 
-        # ── Trend quality: reject extended / chasing entries ────────
+    # ── Trend quality: reject extended / chasing entries ────────
     try:
         high_30      = float(df1d["High"].tail(30).max())
         low_30       = float(df1d["Low"].tail(30).min())
@@ -948,6 +945,8 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
                 return None   # price near 30d low and ADX not expanding — oversold
     except Exception:
         pass
+    if htf_bias != "NEUTRAL":
+        reasons.append(f"HTF {htf_bias} bias confirmed")
 
     # ── Market Regime — adapt TP3 and risk to conditions ──────
     regime, adx, atr_mult, regime_reason = get_market_regime()
@@ -1189,7 +1188,7 @@ def analyse_one(sym: str, ticker: dict) -> Optional["SignalResult"]:
         return result
 
     except Exception as e:
-        print(f"  \u26a0  {sym} analysis error: {type(e).__name__}: {e}")
+        print(f"  \u26a0  {sym} analysis: {e}")
         return None
 
 
@@ -1563,8 +1562,7 @@ class Scanner:
 
         # Guard 3: Open risk check
         # Sync guard with ACTUAL Bitget positions (source of truth)
-        # Sync with Bitget every 10 cycles to avoid rate limiting
-        if _EXECUTOR_AVAILABLE and _trade_executor is not None and self.cycle % 10 == 0:
+        if _EXECUTOR_AVAILABLE and _trade_executor is not None:
             import os as _os4
             if _os4.getenv("BITGET_API_KEY"):
                 try:
@@ -1581,6 +1579,8 @@ class Scanner:
                             sym_norm = sym_raw.split(":")[0]  # "XRP/USDT"
                             open_on_bitget.add(sym_norm)
 
+                    print(f"  [SYNC] Bitget open: {open_on_bitget or 'none'}")
+                    print(f"  [SYNC] Guard open:  {set(guard.open_trades.keys()) or 'none'}")
 
                     # Clear guard entries not on Bitget
                     for s in list(guard.open_trades.keys()):
@@ -1670,8 +1670,7 @@ class Scanner:
                 try:
                     _eq = _trade_executor.client.get_total_equity()
                     _wallet_str = f"\n\n💼 <b>Wallet: ${_eq:,.2f} USDT</b>"
-                except Exception as _we:
-                    print(f"  [WALLET] Error: {_we}")
+                except Exception:
                     _wallet_str = "\n\n💼 Wallet: connecting..."
 
         send_telegram(
@@ -1688,10 +1687,7 @@ class Scanner:
         # Force universe load on startup with retries
         print("Loading universe on startup...")
         for attempt in range(5):
-            try:
-                self._refresh_universe()
-            except Exception as _re:
-                print(f"  Universe refresh error: {_re}")
+            self._refresh_universe()
             if self.universe:
                 print(f"  Universe loaded: {len(self.universe)} coins")
                 break
@@ -1723,3 +1719,4 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\nBot stopped.")
         send_telegram("🛑 <b>Scanner stopped by user.</b>")
+ 
