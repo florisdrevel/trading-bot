@@ -1060,7 +1060,36 @@ def analyse_one(sym: str, ticker: dict) -> Optional["SignalResult"]:
 
         result.score = round(min(result.score + sweep_bonus + ob_bonus, 10.0), 2)
 
-        # ── FVG-anchored TPs ──────────────────────────────────────
+        # ── Structure-anchored TPs ────────────────────────────────
+        # Priority: 1) Swing high/low  2) FVG midpoint  3) ATR fallback
+        recent_highs = df1h["High"].rolling(5).max().dropna()
+        recent_lows  = df1h["Low"].rolling(5).min().dropna()
+
+        if result.direction == "LONG":
+            # Find nearest swing high ABOVE entry as TP target
+            swing_targets = sorted([h for h in recent_highs.values
+                                    if h > result.entry * 1.005],)
+            if swing_targets:
+                swing_tp = swing_targets[0]  # nearest resistance
+                risk     = abs(result.entry - result.sl)
+                rr_swing = (swing_tp - result.entry) / risk if risk > 0 else 0
+                # Only use swing if it gives at least 1.5R (better than random)
+                if rr_swing >= 1.5:
+                    result.tp2 = round(swing_tp, 8)
+                    result.reasons.append(f"🎯 TP = swing resistance")
+        else:
+            # Find nearest swing low BELOW entry for shorts
+            swing_targets = sorted([l for l in recent_lows.values
+                                    if l < result.entry * 0.995], reverse=True)
+            if swing_targets:
+                swing_tp = swing_targets[0]  # nearest support
+                risk     = abs(result.entry - result.sl)
+                rr_swing = (result.entry - swing_tp) / risk if risk > 0 else 0
+                if rr_swing >= 1.5:
+                    result.tp2 = round(swing_tp, 8)
+                    result.reasons.append(f"🎯 TP = swing support")
+
+        # FVG refinement on top of swing target
         tp2_fvg, tp3_fvg = get_fvg_tp(
             fvgs, result.direction, result.entry, result.tp2, result.tp3,
             result.sl
@@ -1069,7 +1098,7 @@ def analyse_one(sym: str, ticker: dict) -> Optional["SignalResult"]:
             fvg_used   = True
             result.tp2 = tp2_fvg
             result.tp3 = tp3_fvg
-            result.reasons.append("\U0001f3af TP2 = FVG midpoint")
+            result.reasons.append("🎯 TP2 = FVG midpoint")
 
         # ── Rebuild R/R with new TP2 ──────────────────────────────
         risk   = abs(result.entry - result.sl)
