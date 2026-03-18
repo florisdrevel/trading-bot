@@ -115,7 +115,7 @@ SESSION_SCORE_MULT = {
     "ASIA":   1.0,   # baseline
     "DEAD":   0.5,   # 30% penalty — dead hours, weaker signals
 }
-MAX_OPEN_RISK_PCT  = 0.03    # 3% max simultaneous open risk → warn + suppress
+MAX_OPEN_RISK_PCT  = 0.05    # 5% max simultaneous open risk (5 trades × 1%)
 NEWS_BLACKOUT_MIN  = 30      # suppress signals 30 min before major events
 NEWS_WARN_MIN      = 60      # warn you 60 min before events
 
@@ -1528,7 +1528,7 @@ class Scanner:
                     except Exception as _ex:
                         print(f"  [EX] Executor error: {_ex}")
             # Register as open trade (auto-expires after 48h via cleanup)
-            guard.add_trade(sig.symbol, pos["risk_pct"], sig.direction)
+            guard.add_trade(sig.symbol, RISK_PER_TRADE * 100, sig.direction)  # 1% per trade
             time.sleep(0.35)
 
         # Auto-cleanup stale open trades (>48h)
