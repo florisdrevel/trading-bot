@@ -35,9 +35,12 @@ load_dotenv(find_dotenv(), override=True)
 try:
     from trade_executor import executor as _trade_executor, MAX_OPEN_POSITIONS
     _EXECUTOR_AVAILABLE = True
-except ImportError:
+    print("  [EX] Executor loaded ✅")
+except Exception as _ex_import_err:
     _trade_executor     = None
     _EXECUTOR_AVAILABLE = False
+    MAX_OPEN_POSITIONS  = 5  # fallback value
+    print(f"  [EX] Executor not available: {_ex_import_err}")
 
 # ──────────────────────────────────────────────
 #  ⚙️  CONFIGURATION
