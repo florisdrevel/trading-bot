@@ -296,7 +296,6 @@ class RiskGuard:
 
 # Singleton — shared across all threads
 guard = RiskGuard()
-_FILTER_COUNTS: dict = {}  # tracks why signals get filtered
 
 
 # ──────────────────────────────────────────────
@@ -746,7 +745,6 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
       Gate 2 — Confirmation     (momentum/volume/pattern indicators)
     Signal fires when: total_score >= MIN_SCORE AND confirmations >= MIN_CONFIRMATIONS
     """
-    global _FILTER_COUNTS
     r1  = df1h.iloc[-1]
     r4  = df4h.iloc[-1]
     rd  = df1d.iloc[-1]
@@ -917,31 +915,39 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     score = round(min(raw_pts / TRUE_MAX_PTS * 10, 10.0), 2)
 
     if score < MIN_SCORE:
-        _FILTER_COUNTS["low_score"] = _FILTER_COUNTS.get("low_score", 0) + 1
         return None
     if confirms < MIN_CONFIRMATIONS:
-        _FILTER_COUNTS["low_confirms"] = _FILTER_COUNTS.get("low_confirms", 0) + 1
         return None
 
     # Night session gate: 00:00-06:00 UTC → only score ≥ 6.5
     from datetime import datetime, timezone as _tz
     _hour = datetime.now(_tz.utc).hour
     if 0 <= _hour < 6 and score < 6.5:
-        _FILTER_COUNTS["night_gate"] = _FILTER_COUNTS.get("night_gate", 0) + 1
         return None
 
     # ── HTF Bias filter — only trade WITH the daily trend ────────
     htf_bias, bias_reason = get_htf_bias()
     if htf_bias == "SHORT" and direction == "LONG":
-        _FILTER_COUNTS["htf_bias"] = _FILTER_COUNTS.get("htf_bias", 0) + 1
         return None
     if htf_bias == "LONG"  and direction == "SHORT":
-        _FILTER_COUNTS["htf_bias"] = _FILTER_COUNTS.get("htf_bias", 0) + 1
         return None
 
-    # ── Trend quality filter disabled — was blocking all signals ──
-    # Will re-enable once scoring is calibrated
-    pass
+    # ── Trend quality: reject extended / chasing entries ────────
+    try:
+        high_30      = float(df1d["High"].tail(30).max())
+        low_30       = float(df1d["Low"].tail(30).min())
+        rng_30       = high_30 - low_30
+        if rng_30 > 0:
+            pos_in_range = (price - low_30) / rng_30   # 0=bottom, 1=top
+            adx_now      = float(df1h["ADX"].iloc[-1]) if "ADX" in df1h.columns else 25
+            adx_prev     = float(df1h["ADX"].iloc[-4]) if "ADX" in df1h.columns else 25
+            adx_rising   = adx_now > adx_prev + 1.0
+            if direction == "LONG"  and pos_in_range > 0.88 and not adx_rising:
+                return None
+            if direction == "SHORT" and pos_in_range < 0.12 and not adx_rising:
+                return None
+    except Exception:
+        pass
     if htf_bias != "NEUTRAL":
         reasons.append(f"HTF {htf_bias} bias confirmed")
 
@@ -1055,7 +1061,6 @@ def analyse_one(sym: str, ticker: dict) -> Optional["SignalResult"]:
     Full pipeline for one symbol.
     Layers: pre-filter → session mult → indicators → SMC (FVG/sweep/OB)
     """
-    global _FILTER_COUNTS
     passes, reason = pre_filter(ticker)
     if not passes:
         return None  # pre_filter blocked
@@ -1166,7 +1171,6 @@ def analyse_one(sym: str, ticker: dict) -> Optional["SignalResult"]:
 
         # Recheck MIN_RR with FVG-adjusted TP
         if result.rr < MIN_RR:
-            _FILTER_COUNTS["low_rr"] = _FILTER_COUNTS.get("low_rr", 0) + 1
             return None
 
         # ── Final confidence label ────────────────────────────────
