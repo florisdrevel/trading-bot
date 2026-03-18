@@ -1191,7 +1191,9 @@ def analyse_one(sym: str, ticker: dict) -> Optional["SignalResult"]:
         return result
 
     except Exception as e:
+        import traceback
         print(f"  \u26a0  {sym} analysis: {e}")
+        print(f"  \u26a0  {traceback.format_exc()[-300:]}")
         return None
 
 
