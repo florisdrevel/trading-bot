@@ -669,11 +669,18 @@ class TradeExecutor:
             max_notional = max_margin * leverage
             notional     = min(risk_usd / sl_dist, max_notional)
             # Bitget minimum order = $5 notional — ensure we meet it
+            # Enforce Bitget $5 minimum BEFORE calculating qty
             notional     = max(notional, 5.5)
-            sym_info = self.client.get_symbol_info(symbol)
-            min_size = float(sym_info.get("minTradeNum", 0.001))
-            size_precision = int(sym_info.get("volumePlace", 3))
-            qty = max(round(notional / entry, size_precision), min_size)
+            sym_info     = self.client.get_symbol_info(symbol)
+            # Use ccxt precision fields
+            mkt          = sym_info
+            prec         = mkt.get("precision", {})
+            import math as _math
+            price_tick   = float(prec.get("price", 0.0001) or 0.0001)
+            amt_tick     = float(prec.get("amount", 1) or 1)
+            size_precision = max(0, -int(_math.floor(_math.log10(amt_tick)))) if amt_tick < 1 else 0
+            min_size     = float(mkt.get("limits", {}).get("amount", {}).get("min", 0.001) or 0.001)
+            qty          = max(round(notional / entry, size_precision), min_size)
 
             # Bitget minimum order = 5 USDT notional
             BITGET_MIN_NOTIONAL = 6.0  # slightly above 5 to avoid edge cases
