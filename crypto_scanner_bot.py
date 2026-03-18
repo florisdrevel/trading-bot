@@ -57,7 +57,7 @@ MAX_PRICE_CHANGE = 25.0       # Ignore pumped/rugged coins already >25%
 MIN_TRADES       = 1_000      # Min 24h trade count — real liquidity check
 
 # ── Signal quality gates ──
-MIN_SCORE        = 5.5        # Quality floor — high conviction signals only
+MIN_SCORE        = 5.5        # Quality floor        # Quality floor — high conviction signals only
 
 # Correlation groups — max 1 open position per group at a time
 CORR_GROUPS = [
@@ -898,7 +898,7 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     # ════════════════════════════════════════════
     # DECIDE DIRECTION + APPLY GATES
     # ════════════════════════════════════════════
-    TRUE_MAX_PTS = 13.0   # updated true max with new weights
+    TRUE_MAX_PTS = 11.9   # actual max achievable points
     MIN_CONFIRMATIONS = 2  # need at least 2 confirmation indicators to agree
 
     if long_pts >= short_pts:
@@ -932,24 +932,7 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     if htf_bias == "LONG"  and direction == "SHORT":
         return None
 
-    # ── Trend quality: reject extended / chasing entries ────────
-    try:
-        high_30      = float(df1d["High"].tail(30).max())
-        low_30       = float(df1d["Low"].tail(30).min())
-        rng_30       = high_30 - low_30
-        if rng_30 > 0:
-            pos_in_range = (price - low_30) / rng_30   # 0=bottom, 1=top
-            adx_now      = float(df1h["ADX"].iloc[-1]) if "ADX" in df1h.columns else 25
-            adx_prev     = float(df1h["ADX"].iloc[-4]) if "ADX" in df1h.columns else 25
-            adx_rising   = adx_now > adx_prev + 1.0
-            if direction == "LONG"  and pos_in_range > 0.88 and not adx_rising:
-                return None
-            if direction == "SHORT" and pos_in_range < 0.12 and not adx_rising:
-                return None
-    except Exception:
-        pass
-    if htf_bias != "NEUTRAL":
-        reasons.append(f"HTF {htf_bias} bias confirmed")
+        # ── Trend quality filter: disabled ──────────────
 
     # ── Market Regime — adapt TP3 and risk to conditions ──────
     regime, adx, atr_mult, regime_reason = get_market_regime()
