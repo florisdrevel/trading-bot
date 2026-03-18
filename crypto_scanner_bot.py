@@ -123,7 +123,7 @@ SESSION_SCORE_MULT = {
     "NY":     1.5,   # 50% score bonus — take these signals seriously
     "LONDON": 1.2,   # 20% score bonus
     "ASIA":   1.0,   # baseline
-    "DEAD":   0.5,   # 30% penalty — dead hours, weaker signals
+    "DEAD":   0.8,   # 20% penalty — dead hours, still allows good signals
 }
 MAX_OPEN_RISK_PCT  = 0.05    # 5% max simultaneous open risk (5 trades × 1%)
 NEWS_BLACKOUT_MIN  = 30      # suppress signals 30 min before major events
@@ -897,7 +897,7 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     # ════════════════════════════════════════════
     # DECIDE DIRECTION + APPLY GATES
     # ════════════════════════════════════════════
-    TRUE_MAX_PTS = 13.0   # updated true max with new weights
+    TRUE_MAX_PTS = 11.9   # actual achievable max
     MIN_CONFIRMATIONS = 2  # need at least 2 confirmation indicators to agree
 
     if long_pts >= short_pts:
