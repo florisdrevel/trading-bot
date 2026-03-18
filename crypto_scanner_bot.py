@@ -36,11 +36,10 @@ try:
     from trade_executor import executor as _trade_executor, MAX_OPEN_POSITIONS
     _EXECUTOR_AVAILABLE = True
     print("  [EX] Executor loaded ✅")
-except Exception as _ex_import_err:
+except ImportError:
     _trade_executor     = None
     _EXECUTOR_AVAILABLE = False
-    MAX_OPEN_POSITIONS  = 5  # fallback value
-    print(f"  [EX] Executor not available: {_ex_import_err}")
+    MAX_OPEN_POSITIONS  = 5  # fallback
 
 # ──────────────────────────────────────────────
 #  ⚙️  CONFIGURATION
@@ -898,7 +897,7 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     # ════════════════════════════════════════════
     # DECIDE DIRECTION + APPLY GATES
     # ════════════════════════════════════════════
-    TRUE_MAX_PTS = 11.9   # actual max achievable points
+    TRUE_MAX_PTS = 13.0   # updated true max with new weights
     MIN_CONFIRMATIONS = 2  # need at least 2 confirmation indicators to agree
 
     if long_pts >= short_pts:
@@ -1563,8 +1562,7 @@ class Scanner:
 
         # Guard 3: Open risk check
         # Sync guard with ACTUAL Bitget positions (source of truth)
-        # Sync with Bitget every 10 cycles to avoid rate limiting
-        if _EXECUTOR_AVAILABLE and _trade_executor is not None and self.cycle % 10 == 0:
+        if _EXECUTOR_AVAILABLE and _trade_executor is not None:
             import os as _os4
             if _os4.getenv("BITGET_API_KEY"):
                 try:
@@ -1670,8 +1668,7 @@ class Scanner:
                 try:
                     _eq = _trade_executor.client.get_total_equity()
                     _wallet_str = f"\n\n💼 <b>Wallet: ${_eq:,.2f} USDT</b>"
-                except Exception as _we:
-                    print(f"  [WALLET] Error: {_we}")
+                except Exception:
                     _wallet_str = "\n\n💼 Wallet: connecting..."
 
         send_telegram(
