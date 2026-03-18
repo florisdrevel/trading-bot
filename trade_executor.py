@@ -753,19 +753,18 @@ class TradeExecutor:
                    f"Position closed immediately to protect capital.")
                 return False
 
-            # Step 4: Place TP1 — use full qty to avoid min lot issues
+            # Step 4: Place TP at tp2 level (3.5x ATR = 2.3R)
+            # tp1 is only 1.0x ATR = 0.67R — not worth placing as exchange order
             tp1_order_id = ""
-            try:
-                tp1_oid   = _client_oid("tp1")
-                tp1_order = self.client.place_tp_order(
-                    symbol, qty, tp1, hold_side, client_oid=tp1_oid)
-                tp1_order_id = tp1_order.get("orderId", "") if tp1_order else ""
-                print(f"  [EX] TP1 placed: {tp1_order_id}")
-            except Exception as _tp1_e:
-                print(f"  [EX] TP1 failed (non-critical): {_tp1_e}")
-
-            # Step 5: Skip TP2 — single TP keeps it simple and avoids lot size issues
             tp2_order_id = ""
+            try:
+                tp2_oid   = _client_oid("tp2")
+                tp2_order = self.client.place_tp_order(
+                    symbol, qty, tp2, hold_side, client_oid=tp2_oid)
+                tp2_order_id = tp2_order.get("orderId", "") if tp2_order else ""
+                print(f"  [EX] TP placed at TP2 ({tp2}): {tp2_order_id}")
+            except Exception as _tp2_e:
+                print(f"  [EX] TP failed (non-critical): {_tp2_e}")
 
             # Record active trade
             trade = ActiveTrade(
@@ -836,11 +835,13 @@ class TradeExecutor:
 
             pos_size = float(pos.get("total", 0))
 
-            # Check if TP1 hit (position size reduced by ~35%)
+            # Check if TP1 hit by PRICE crossing tp1 level
             if not trade.tp1_hit:
-                expected_after_tp1 = trade.size_total * (1 - TP1_CLOSE_PCT)
-                if pos_size <= expected_after_tp1 * 1.05:  # 5% tolerance
-                    self._handle_tp1(trade)
+                current_price = float(pos.get("markPrice", 0) or 0)
+                if current_price > 0:
+                    tp1_hit = (trade.direction == "LONG"  and current_price >= trade.tp1) or                               (trade.direction == "SHORT" and current_price <= trade.tp1)
+                    if tp1_hit:
+                        self._handle_tp1(trade)
 
             # Check if TP2 hit (position size reduced by ~80%)
             elif not trade.tp2_hit:
