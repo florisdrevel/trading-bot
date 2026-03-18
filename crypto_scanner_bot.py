@@ -1629,8 +1629,11 @@ class Scanner:
                         _executed = _trade_executor.on_signal(sig)
                         if _executed:
                             print(f"  [EX] Trade auto-executed: {sig.symbol}")
+                        else:
+                            print(f"  [EX] Trade skipped: {sig.symbol}")
                     except Exception as _ex:
                         print(f"  [EX] Executor error: {_ex}")
+                        send_telegram(f"⚠️ Executor error on {sig.symbol}: {_ex}")
             # Register as open trade (auto-expires after 48h via cleanup)
             guard.add_trade(sig.symbol, RISK_PER_TRADE * 100, sig.direction)  # 1% per trade
             time.sleep(0.35)
