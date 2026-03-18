@@ -645,12 +645,20 @@ class TradeExecutor:
 
             # Get market regime for adaptive sizing
             regime = getattr(sig, "regime", "RANGING")
+            score  = getattr(sig, "score", 5.5)
 
-            # Calculate position size — reduce in volatile conditions
-            base_risk = RISK_PCT
+            # Conviction-based risk sizing
+            # Higher quality signals earn slightly more size
+            if   score >= 8.5: conv_risk = 0.015   # APEX  — 1.5%
+            elif score >= 7.0: conv_risk = 0.0125  # ELITE — 1.25%
+            elif score >= 5.5: conv_risk = 0.010   # HIGH  — 1.0%
+            else:              conv_risk = 0.0075  # BASE  — 0.75%
+
+            # Halve size in volatile regime
             if regime == "VOLATILE":
-                base_risk = RISK_PCT * 0.5   # half size in volatile markets
-            risk_usd = min(balance * base_risk, balance * 0.025)
+                conv_risk *= 0.5
+
+            risk_usd = balance * conv_risk
             sl_dist  = abs(entry - sl) / entry
             if sl_dist <= 0:
                 return False
@@ -907,8 +915,39 @@ class TradeExecutor:
 
         equity_now = self.client.get_total_equity()
 
-        # P&L = current equity minus equity when trade opened
-        total_pnl = equity_now - trade.entry_equity
+        # P&L: try Bitget closed positions API first, fallback to equity diff
+        total_pnl = equity_now - trade.entry_equity  # fallback
+        try:
+            import hmac as _h, hashlib as _hs, base64 as _b64
+            import json as _json, requests as _req, time as _time
+            sym  = trade.symbol.replace("/","").replace(":USDT","").upper()
+            ts   = str(int(_time.time() * 1000))
+            path = f"/api/v2/mix/order/fill-history?symbol={sym}&productType=USDT-FUTURES&limit=10"
+            msg  = ts + "GET" + path
+            sig  = _b64.b64encode(
+                _h.new(self.client.exchange.secret.encode(),
+                       msg.encode(), _hs.sha256).digest()
+            ).decode()
+            r = _req.get(f"https://api.bitget.com{path}", headers={
+                "ACCESS-KEY": self.client.exchange.apiKey,
+                "ACCESS-SIGN": sig,
+                "ACCESS-PASSPHRASE": self.client.exchange.password,
+                "ACCESS-TIMESTAMP": ts,
+                "Content-Type": "application/json", "locale": "en-US",
+            }, timeout=8)
+            fills = r.json().get("data", {}).get("fillList", [])
+            if fills:
+                # Sum realized PnL from fills since trade open
+                open_ts = int(trade.open_time * 1000)
+                realized = sum(
+                    float(f.get("profit", 0))
+                    for f in fills
+                    if int(f.get("cTime", 0)) >= open_ts
+                )
+                if realized != 0:
+                    total_pnl = realized
+        except Exception:
+            pass  # fallback equity diff already set
 
         self.tracker.record(total_pnl)
         tg(self._fmt_close(trade, equity_now, total_pnl))
@@ -1097,8 +1136,23 @@ _TIERS = [
 ]
 
 def _calc_leverage(score: float, atr_pct: float) -> int:
-    """Fixed 10x leverage — consistent and matches Bitget default."""
-    return 10
+    """
+    Dynamic leverage based on signal quality and volatility.
+    Higher conviction = more leverage. Higher volatility = less leverage.
+    Hard cap at MAX_LEVERAGE.
+    """
+    # Base leverage from signal score
+    if   score >= 8.5:  base_lev = 15   # APEX — maximum conviction
+    elif score >= 7.0:  base_lev = 12   # ELITE — strong signal
+    elif score >= 5.5:  base_lev =  8   # HIGH  — good signal
+    else:               base_lev =  5   # BASE  — conservative
+
+    # Reduce leverage in volatile conditions
+    if   atr_pct >= 5.0: base_lev = max(3,  base_lev - 5)   # very volatile
+    elif atr_pct >= 3.0: base_lev = max(5,  base_lev - 3)   # moderately volatile
+    elif atr_pct < 1.0:  base_lev = min(base_lev + 2, MAX_LEVERAGE)  # low vol bonus
+
+    return min(base_lev, MAX_LEVERAGE)
 
 
 # ══════════════════════════════════════════════════════
