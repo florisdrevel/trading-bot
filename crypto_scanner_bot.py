@@ -644,8 +644,8 @@ def enrich(df: pd.DataFrame) -> pd.DataFrame:
         senkou_a_raw   = ((df["tenkan"] + df["kijun"]) / 2).shift(-26)
         senkou_b_raw   = ((h.rolling(52).max() + l.rolling(52).min()) / 2).shift(-26)
         # Fill with last valid value so iloc[-1] always has a number
-        df["senkou_a"] = senkou_a_raw.fillna(method="ffill").fillna(method="bfill")
-        df["senkou_b"] = senkou_b_raw.fillna(method="ffill").fillna(method="bfill")
+        df["senkou_a"] = senkou_a_raw.ffill().bfill()
+        df["senkou_b"] = senkou_b_raw.ffill().bfill()
     except Exception:
         df["tenkan"] = df["kijun"] = df["senkou_a"] = df["senkou_b"] = float("nan")
 
@@ -1423,11 +1423,13 @@ class Scanner:
     # ── heartbeat ────────────────────────────────
     def _heartbeat(self):
         ts  = datetime.now(timezone.utc).strftime("%H:%M UTC")
+        # Use per-cycle stats (reset after each heartbeat to avoid huge numbers)
         pf  = self.stats["filtered"]
         sc  = self.stats["scanned"]
         pct = f"{pf/sc*100:.0f}%" if sc else "—"
         halted, halt_r = guard.is_halted()
-        open_risk = guard.open_risk_pct()
+        open_risk  = guard.open_risk_pct()
+        open_count = len(_trade_executor.active_trades) if _EXECUTOR_AVAILABLE and _trade_executor else 0
         news_state, _ = guard.news_status()
         halt_str  = f"\n🚨 HALTED: {halt_r}" if halted else ""
         news_str  = f"\n⏰ News {news_state.upper()}" if news_state != "clear" else ""
@@ -1436,12 +1438,14 @@ class Scanner:
             f"Universe: {len(self.universe)} coins · Cycle #{self.cycle}\n"
             f"Filtered: {pct} ({pf}/{sc})\n"
             f"Signals: {self.stats['signals']}  Alerts: {self.stats['alerts_sent']}\n"
-            f"Open risk: <b>{open_risk:.1f}%</b> / {MAX_OPEN_RISK_PCT*100:.0f}% max\n"
+            f"Open positions: <b>{open_count}</b> / {MAX_OPEN_POSITIONS} · Risk: <b>{open_risk:.1f}%</b> / {MAX_OPEN_RISK_PCT*100:.0f}%\n"
             f"Daily P&L: {guard.daily_pnl_pct:+.1f}% / -{DAILY_LOSS_LIMIT*100:.0f}% limit"
             f"{halt_str}{news_str}"
         )
         send_telegram(msg, silent=True)
         self.last_heartbeat = time.time()
+        # Reset cumulative stats after each heartbeat
+        self.stats = {"scanned": 0, "filtered": 0, "signals": 0, "alerts_sent": 0}
 
     # ── one full cycle ────────────────────────────
     def run_cycle(self):
@@ -1497,6 +1501,8 @@ class Scanner:
         # Deduplicate and send
         new_alerts = [s for s in signals if not self._is_dup(s.symbol, s.direction)]
         self.stats["alerts_sent"] += len(new_alerts)
+        if signals and not new_alerts:
+            print(f"  [DUP] All {len(signals)} signals filtered as duplicates")
 
         # Console summary
         passed = scanned - filtered
@@ -1629,19 +1635,17 @@ class Scanner:
             self._mark(sig.symbol, sig.direction)
             # Auto-execute on Bitget if credentials configured
             if _EXECUTOR_AVAILABLE and _trade_executor is not None:
-                import os as _os
-                if _os.getenv("BITGET_API_KEY"):
-                    try:
-                        print(f"  [EX] Calling on_signal for {sig.symbol}")
-                        _executed = _trade_executor.on_signal(sig)
-                        if _executed:
-                            print(f"  [EX] Trade auto-executed: {sig.symbol}")
-                        else:
-                            print(f"  [EX] Trade skipped: {sig.symbol}")
-                            send_telegram(f"⏭ {sig.symbol} signal fired but trade skipped — check Railway logs")
-                    except Exception as _ex:
-                        print(f"  [EX] Executor error: {_ex}")
-                        send_telegram(f"⚠️ Executor error on {sig.symbol}:\n{_ex}")
+                try:
+                    print(f"  [EX] Calling on_signal for {sig.symbol}")
+                    _executed = _trade_executor.on_signal(sig)
+                    if _executed:
+                        print(f"  [EX] Trade auto-executed: {sig.symbol}")
+                    else:
+                        print(f"  [EX] Trade skipped: {sig.symbol}")
+                        send_telegram(f"⏭ {sig.symbol} skipped — check Railway logs")
+                except Exception as _ex:
+                    print(f"  [EX] Executor error: {_ex}")
+                    send_telegram(f"⚠️ Executor error on {sig.symbol}:\n{_ex}")
             # Register as open trade (auto-expires after 48h via cleanup)
             guard.add_trade(sig.symbol, RISK_PER_TRADE * 100, sig.direction)  # 1% per trade
             time.sleep(0.35)
