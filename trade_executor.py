@@ -753,18 +753,19 @@ class TradeExecutor:
                    f"Position closed immediately to protect capital.")
                 return False
 
-            # Step 4: Place TP1 (35% reduce-only limit)
-            tp1_oid  = _client_oid("tp1")
-            close_side = "sell" if direction == "LONG" else "buy"
-            tp1_order = self.client.place_tp_order(
-                symbol, qty * TP1_CLOSE_PCT, tp1, hold_side, client_oid=tp1_oid)
-            tp1_order_id = tp1_order.get("orderId", "") if tp1_order else ""
+            # Step 4: Place TP1 — use full qty to avoid min lot issues
+            tp1_order_id = ""
+            try:
+                tp1_oid   = _client_oid("tp1")
+                tp1_order = self.client.place_tp_order(
+                    symbol, qty, tp1, hold_side, client_oid=tp1_oid)
+                tp1_order_id = tp1_order.get("orderId", "") if tp1_order else ""
+                print(f"  [EX] TP1 placed: {tp1_order_id}")
+            except Exception as _tp1_e:
+                print(f"  [EX] TP1 failed (non-critical): {_tp1_e}")
 
-            # Step 5: Place TP2 (45% reduce-only limit)
-            tp2_oid   = _client_oid("tp2")
-            tp2_order = self.client.place_tp_order(
-                symbol, qty * TP2_CLOSE_PCT, tp2, hold_side, client_oid=tp2_oid)
-            tp2_order_id = tp2_order.get("orderId", "") if tp2_order else ""
+            # Step 5: Skip TP2 — single TP keeps it simple and avoids lot size issues
+            tp2_order_id = ""
 
             # Record active trade
             trade = ActiveTrade(
