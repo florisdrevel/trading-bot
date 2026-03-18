@@ -296,6 +296,7 @@ class RiskGuard:
 
 # Singleton — shared across all threads
 guard = RiskGuard()
+_FILTER_COUNTS: dict = {}  # tracks why signals get filtered
 
 
 # ──────────────────────────────────────────────
@@ -915,21 +916,26 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     score = round(min(raw_pts / TRUE_MAX_PTS * 10, 10.0), 2)
 
     if score < MIN_SCORE:
+        _FILTER_COUNTS["low_score"] = _FILTER_COUNTS.get("low_score", 0) + 1
         return None
     if confirms < MIN_CONFIRMATIONS:
+        _FILTER_COUNTS["low_confirms"] = _FILTER_COUNTS.get("low_confirms", 0) + 1
         return None
 
     # Night session gate: 00:00-06:00 UTC → only score ≥ 7.0
     from datetime import datetime, timezone as _tz
     _hour = datetime.now(_tz.utc).hour
     if 0 <= _hour < 6 and score < 7.0:
+        _FILTER_COUNTS["night_gate"] = _FILTER_COUNTS.get("night_gate", 0) + 1
         return None
 
     # ── HTF Bias filter — only trade WITH the daily trend ────────
     htf_bias, bias_reason = get_htf_bias()
     if htf_bias == "SHORT" and direction == "LONG":
+        _FILTER_COUNTS["htf_bias"] = _FILTER_COUNTS.get("htf_bias", 0) + 1
         return None
     if htf_bias == "LONG"  and direction == "SHORT":
+        _FILTER_COUNTS["htf_bias"] = _FILTER_COUNTS.get("htf_bias", 0) + 1
         return None
 
     # ── Trend quality: reject extended / chasing entries ────────
@@ -943,9 +949,11 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
             adx_prev     = float(df1h["ADX"].iloc[-4]) if "ADX" in df1h.columns else 25
             adx_rising   = adx_now > adx_prev + 1.0
             if direction == "LONG"  and pos_in_range > 0.88 and not adx_rising:
-                return None   # price near 30d high and ADX not expanding — extended
+                _FILTER_COUNTS["extended"] = _FILTER_COUNTS.get("extended", 0) + 1
+                return None
             if direction == "SHORT" and pos_in_range < 0.12 and not adx_rising:
-                return None   # price near 30d low and ADX not expanding — oversold
+                _FILTER_COUNTS["oversold"] = _FILTER_COUNTS.get("oversold", 0) + 1
+                return None
     except Exception:
         pass
     if htf_bias != "NEUTRAL":
@@ -1171,6 +1179,7 @@ def analyse_one(sym: str, ticker: dict) -> Optional["SignalResult"]:
 
         # Recheck MIN_RR with FVG-adjusted TP
         if result.rr < MIN_RR:
+            _FILTER_COUNTS["low_rr"] = _FILTER_COUNTS.get("low_rr", 0) + 1
             return None
 
         # ── Final confidence label ────────────────────────────────
@@ -1191,9 +1200,7 @@ def analyse_one(sym: str, ticker: dict) -> Optional["SignalResult"]:
         return result
 
     except Exception as e:
-        import traceback
-        print(f"  \u26a0  {sym} analysis: {e}")
-        print(f"  \u26a0  {traceback.format_exc()[-300:]}")
+        print(f"  \u26a0  {sym} analysis error: {type(e).__name__}: {e}")
         return None
 
 
@@ -1567,7 +1574,8 @@ class Scanner:
 
         # Guard 3: Open risk check
         # Sync guard with ACTUAL Bitget positions (source of truth)
-        if _EXECUTOR_AVAILABLE and _trade_executor is not None:
+        # Sync with Bitget every 10 cycles to avoid rate limiting
+        if _EXECUTOR_AVAILABLE and _trade_executor is not None and self.cycle % 10 == 0:
             import os as _os4
             if _os4.getenv("BITGET_API_KEY"):
                 try:
@@ -1584,8 +1592,6 @@ class Scanner:
                             sym_norm = sym_raw.split(":")[0]  # "XRP/USDT"
                             open_on_bitget.add(sym_norm)
 
-                    print(f"  [SYNC] Bitget open: {open_on_bitget or 'none'}")
-                    print(f"  [SYNC] Guard open:  {set(guard.open_trades.keys()) or 'none'}")
 
                     # Clear guard entries not on Bitget
                     for s in list(guard.open_trades.keys()):
@@ -1692,7 +1698,10 @@ class Scanner:
         # Force universe load on startup with retries
         print("Loading universe on startup...")
         for attempt in range(5):
-            self._refresh_universe()
+            try:
+                self._refresh_universe()
+            except Exception as _re:
+                print(f"  Universe refresh error: {_re}")
             if self.universe:
                 print(f"  Universe loaded: {len(self.universe)} coins")
                 break
