@@ -1255,12 +1255,14 @@ def format_signal_msg(s, rank: int, total: int) -> str:
     sess  = getattr(s, "session", "")
     regime = getattr(s, "regime", "")
     regime_icon = "📈" if regime == "TRENDING" else ("⚡" if regime == "VOLATILE" else "↔️")
+    sl_pct  = abs(s.entry - s.sl)  / s.entry * 100
+    tp2_pct = abs(s.entry - s.tp2) / s.entry * 100
     return (
         f"{arrow} <b>{s.direction} {s.symbol}</b> {conf}\n"
-        f"Score <b>{s.score:.1f}</b> · {sess} · R/R <b>{s.rr:.1f}×</b> · {regime_icon} {regime}\n"
-        f"Entry <b>{fmt_price(s.entry)}</b> · "
-        f"SL {fmt_price(s.sl)} · "
-        f"TP2 {fmt_price(s.tp2)}"
+        f"Score <b>{s.score:.1f}</b> · R/R <b>{s.rr:.1f}×</b> · {regime_icon} {regime}\n"
+        f"Entry <b>{fmt_price(s.entry)}</b>\n"
+        f"🛑 SL {fmt_price(s.sl)} (-{sl_pct:.1f}%)\n"
+        f"🎯 TP1 {fmt_price(s.tp1)} · TP2 {fmt_price(s.tp2)} (+{tp2_pct:.1f}%)"
     )
 
 
