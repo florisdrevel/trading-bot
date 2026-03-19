@@ -651,6 +651,8 @@ def enrich(df: pd.DataFrame) -> pd.DataFrame:
         senkou_a_raw = ((df["tenkan"] + df["kijun"]) / 2).shift(-26)
         senkou_b_raw = ((h.rolling(52).max() + l.rolling(52).min()) / 2).shift(-26)
         # Fill with last valid value so iloc[-1] always has a number
+        df["senkou_a"] = senkou_a_raw.fillna(method="ffill").fillna(method="bfill")
+        df["senkou_b"] = senkou_b_raw.fillna(method="ffill").fillna(method="bfill")
         df["senkou_a"] = senkou_a_raw.ffill().bfill()
         df["senkou_b"] = senkou_b_raw.ffill().bfill()
     except Exception:
@@ -1518,6 +1520,7 @@ class Scanner:
         pct = f"{pf / sc * 100:.0f}%" if sc else "—"
         halted, halt_r = guard.is_halted()
         open_risk = guard.open_risk_pct()
+        open_risk = guard.open_risk_pct()
         open_count = len(_trade_executor.active_trades) if _EXECUTOR_AVAILABLE and _trade_executor else 0
         news_state, _ = guard.news_status()
         halt_str = f"\n🚨 HALTED: {halt_r}" if halted else ""
@@ -1527,6 +1530,7 @@ class Scanner:
             f"Universe: {len(self.universe)} coins · Cycle #{self.cycle}\n"
             f"Filtered: {pct} ({pf}/{sc})\n"
             f"Signals: {self.stats['signals']}  Alerts: {self.stats['alerts_sent']}\n"
+            f"Open risk: <b>{open_risk:.1f}%</b> / {MAX_OPEN_RISK_PCT * 100:.0f}% max\n"
             f"Open positions: <b>{open_count}</b> / {MAX_OPEN_POSITIONS} · Risk: <b>{open_risk:.1f}%</b> / {MAX_OPEN_RISK_PCT * 100:.0f}%\n"
             f"Daily P&L: {guard.daily_pnl_pct:+.1f}% / -{DAILY_LOSS_LIMIT * 100:.0f}% limit"
             f"{halt_str}{news_str}"
@@ -1724,6 +1728,19 @@ class Scanner:
             self._mark(sig.symbol, sig.direction)
             # Auto-execute on Bitget if credentials configured
             if _EXECUTOR_AVAILABLE and _trade_executor is not None:
+                import os as _os
+                if _os.getenv("BITGET_API_KEY"):
+                    try:
+                        print(f"  [EX] Calling on_signal for {sig.symbol}")
+                        _executed = _trade_executor.on_signal(sig)
+                        if _executed:
+                            print(f"  [EX] Trade auto-executed: {sig.symbol}")
+                        else:
+                            print(f"  [EX] Trade skipped: {sig.symbol}")
+                            send_telegram(f"⏭ {sig.symbol} signal fired but trade skipped — check Railway logs")
+                    except Exception as _ex:
+                        print(f"  [EX] Executor error: {_ex}")
+                        send_telegram(f"⚠️ Executor error on {sig.symbol}:\n{_ex}")
                 try:
                     print(f"  [EX] Calling on_signal for {sig.symbol}")
                     _executed = _trade_executor.on_signal(sig)
