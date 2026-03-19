@@ -220,10 +220,11 @@ class BitgetClient:
 
     def set_leverage(self, symbol: str, leverage: int, hold_side: str = "long") -> bool:
         try:
-            self._request("POST", "/api/v2/mix/account/set-leverage",
-                          body={"symbol": _bg_symbol(symbol), "productType": PRODUCT_TYPE,
-                                "marginCoin": MARGIN_COIN, "leverage": str(leverage),
-                                "holdSide": hold_side})
+            body = {"symbol": _bg_symbol(symbol), "productType": PRODUCT_TYPE,
+                    "marginCoin": MARGIN_COIN, "leverage": str(leverage),
+                    "holdSide": hold_side}
+            print(f"  [LEV] Setting leverage: {body}")
+            self._request("POST", "/api/v2/mix/account/set-leverage", body=body)
             return True
         except Exception as e:
             print(f"  set_leverage error: {e}")
@@ -248,6 +249,7 @@ class BitgetClient:
                 "orderType": "market"}
         if client_oid:
             body["clientOid"] = client_oid
+        print(f"  [ORDER] Placing: {body}")
         return self._request("POST", "/api/v2/mix/order/place-order", body=body)
 
     def place_sl_order(self, symbol: str, size: float, trigger_price: float,
@@ -838,4 +840,3 @@ if __name__ == "__main__":
             print("  Connection OK ✅")
         except Exception as e:
             print(f"  Connection FAILED: {e}")
- 
