@@ -651,8 +651,8 @@ def enrich(df: pd.DataFrame) -> pd.DataFrame:
         senkou_a_raw = ((df["tenkan"] + df["kijun"]) / 2).shift(-26)
         senkou_b_raw = ((h.rolling(52).max() + l.rolling(52).min()) / 2).shift(-26)
         # Fill with last valid value so iloc[-1] always has a number
-        df["senkou_a"] = senkou_a_raw.fillna(method="ffill").fillna(method="bfill")
-        df["senkou_b"] = senkou_b_raw.fillna(method="ffill").fillna(method="bfill")
+        df["senkou_a"] = senkou_a_raw.ffill(method="ffill").ffill(method="bfill")
+        df["senkou_b"] = senkou_b_raw.ffill(method="ffill").ffill(method="bfill")
         df["senkou_a"] = senkou_a_raw.ffill().bfill()
         df["senkou_b"] = senkou_b_raw.ffill().bfill()
     except Exception:
