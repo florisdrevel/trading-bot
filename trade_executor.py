@@ -245,7 +245,7 @@ class BitgetClient:
                 "marginMode": MARGIN_MODE, "marginCoin": MARGIN_COIN,
                 "size": _fmt_size(size), "side": side,
                 "tradeSide": "close" if reduce_only else "open",
-                "orderType": "market", "force": "ioc"}
+                "orderType": "market"}
         if client_oid:
             body["clientOid"] = client_oid
         return self._request("POST", "/api/v2/mix/order/place-order", body=body)
