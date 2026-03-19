@@ -172,9 +172,20 @@ class BitgetClient:
         raise Exception("Max retries exceeded")
 
     def get_balance(self) -> float:
-        data = self._request("GET", "/api/v2/mix/account/account",
-                             params={"productType": PRODUCT_TYPE, "marginCoin": MARGIN_COIN})
-        return float(data.get("available", 0))
+        try:
+            bal = self.exchange.fetch_balance({"type": "swap"})
+            return float(bal.get("USDT", {}).get("free", 0) or 0)
+        except Exception:
+            try:
+                data = self._request("GET", "/api/v2/mix/account/accounts",
+                                     params={"productType": PRODUCT_TYPE})
+                if isinstance(data, list):
+                    for acct in data:
+                        if acct.get("marginCoin", "").upper() == "USDT":
+                            return float(acct.get("available", 0) or 0)
+            except Exception:
+                pass
+        return 0.0
 
     def get_total_equity(self) -> float:
         # Use /api/v2/mix/account/accounts (plural) — returns all margin coins
