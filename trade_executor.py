@@ -753,10 +753,13 @@ class TradeExecutor:
         return None
 
     def _calc_partial_pnl(self, trade: ActiveTrade, exit_price: float, qty: float) -> float:
-        if trade.direction == "LONG":
-            return (exit_price - trade.entry_price) * qty
-        else:
-            return (trade.entry_price - exit_price) * qty
+        # Futures P&L = price_diff * qty (qty already in base units, P&L in USDT)
+        # leverage is baked into qty via notional sizing so don't multiply again
+        notional = qty * trade.entry_price  # USDT value of the position
+        pct_move  = (exit_price - trade.entry_price) / trade.entry_price
+        if trade.direction == "SHORT":
+            pct_move = -pct_move
+        return round(notional * pct_move, 4)
 
     def _fmt_open(self, t: ActiveTrade, balance: float, notional: float) -> str:
         sl_pct  = abs(t.entry_price - t.sl) / t.entry_price * 100
@@ -783,7 +786,7 @@ class TradeExecutor:
             f"💰 <b>TP2 HIT — {t.symbol}</b>\n\n"
             f"Partial: ${sign}{pnl:.2f}\n"
             f"Realised: ${t.realised_pnl:+.2f}\n\n"
-            f"🚀 Runner active with trailing stop\n"
+            f"🏃 Runner active — SL locked at TP1 ({_fp(t.tp1)})\n"
             f"<i>{_now()}</i>"
         )
 
