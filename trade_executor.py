@@ -748,6 +748,19 @@ class TradeExecutor:
             self.client.set_margin_mode(symbol)
             time.sleep(0.5)
 
+            # Set leverage and verify it actually took effect
+            for _lev_attempt in range(3):
+                self.client.set_leverage(symbol, leverage, hold_side)
+                time.sleep(0.5)
+                actual_lev = self.client.get_leverage(symbol)
+                if actual_lev == leverage:
+                    print(f"  [EX] Leverage confirmed: {leverage}x")
+                    break
+                print(f"  [EX] Leverage attempt {_lev_attempt+1}: set {leverage}x got {actual_lev}x")
+            else:
+                # Force entry anyway with actual leverage for correct sizing
+                print(f"  [EX] WARNING: Could not set {leverage}x, Bitget using {actual_lev}x")
+                leverage = actual_lev  # use what Bitget actually has
             # Set leverage — just set it, don't waste time verifying
             # After entry, we read actual leverage from the position itself
             self.client.set_leverage(symbol, leverage, hold_side)
@@ -810,14 +823,8 @@ class TradeExecutor:
 
             # Step 4: Place TP at tp2 level (3.5x ATR = 2.3R)
             # tp1 is only 1.0x ATR = 0.67R — not worth placing as exchange order
-            # Step 4: Multi-TP system
-            # TP1 (25%) → exchange order → triggers SL move to break-even
-            # TP2 (35%) → monitored by price → triggers SL move to TP1 level
-            # TP3 (40%) → runner, monitored by price → let it fly
             tp1_order_id = ""
             tp2_order_id = ""
-
-            tp1_qty = round(qty * TP1_CLOSE_PCT, 6)
             try:
                 tp2_oid   = _client_oid("tp2")
                 tp2_order = self.client.place_tp_order(
@@ -826,22 +833,6 @@ class TradeExecutor:
                 print(f"  [EX] TP placed at TP2 ({tp2}): {tp2_order_id}")
             except Exception as _tp2_e:
                 print(f"  [EX] TP failed (non-critical): {_tp2_e}")
-                tp1_oid   = _client_oid("tp1")
-                tp1_order = self.client.place_tp_order(
-                    symbol, tp1_qty, tp1, hold_side, client_oid=tp1_oid)
-                tp1_order_id = tp1_order.get("orderId", "") if tp1_order else ""
-                print(f"  [EX] TP1 placed at {tp1} (25%): {tp1_order_id}")
-            except Exception as _tp1_e:
-                print(f"  [EX] TP1 failed (non-critical): {_tp1_e}")
-                # Fallback: place full TP at TP2 level
-                try:
-                    tp2_oid   = _client_oid("tp2")
-                    tp2_order = self.client.place_tp_order(
-                        symbol, qty, tp2, hold_side, client_oid=tp2_oid)
-                    tp2_order_id = tp2_order.get("orderId", "") if tp2_order else ""
-                    print(f"  [EX] Fallback TP2 placed at {tp2}")
-                except Exception as _tp2_e:
-                    print(f"  [EX] TP2 fallback also failed: {_tp2_e}")
 
             # Record active trade
             trade = ActiveTrade(
@@ -924,24 +915,6 @@ class TradeExecutor:
             elif not trade.tp2_hit:
                 expected_after_tp2 = trade.size_total * TP3_CLOSE_PCT
                 if pos_size <= expected_after_tp2 * 1.05:
-            # Get current mark price
-                    current_price = float(
-                        pos.get("markPrice") or
-                        pos.get("info", {}).get("markPrice") or 0
-            )
-            if current_price <= 0:
-                current_price = self.client.get_price(trade.symbol)
-
-            # TP1 hit → move SL to break-even
-            if not trade.tp1_hit and current_price > 0:
-                tp1_hit = (trade.direction == "LONG"  and current_price >= trade.tp1) or                           (trade.direction == "SHORT" and current_price <= trade.tp1)
-                if tp1_hit:
-                    self._handle_tp1(trade)
-
-            # TP2 hit → move SL to TP1 level, runner targets TP3
-            elif trade.tp1_hit and not trade.tp2_hit and current_price > 0:
-                tp2_hit = (trade.direction == "LONG"  and current_price >= trade.tp2) or                           (trade.direction == "SHORT" and current_price <= trade.tp2)
-                if tp2_hit:
                     self._handle_tp2(trade, pos)
 
             # Check max hold time: 48 hours
@@ -952,30 +925,8 @@ class TradeExecutor:
         except Exception as e:
             print(f"  [CHECK] {trade.symbol}: {e}")
 
-    def _move_sl(self, trade: ActiveTrade, new_sl_price: float, reason: str):
-        """Cancel existing SL and place new one at new_sl_price."""
-        try:
-            # Cancel all existing TPSL orders for this symbol
-            self.client.cancel_tpsl_orders(trade.symbol)
-            time.sleep(0.3)
-            # Place new SL for remaining position size
-            remaining = self.client.get_position(trade.symbol)
-            rem_size  = float(remaining.get("contracts", trade.size_total) or trade.size_total) if remaining else trade.size_total
-            hs        = "buy" if trade.direction == "LONG" else "sell"
-            new_sl    = self.client.place_sl_order(
-                trade.symbol, rem_size, new_sl_price, trade.direction.lower(),
-                client_oid=_client_oid("sl_mv")
-            )
-            trade.sl_order_id = new_sl.get("orderId", "") if new_sl else ""
-            trade.sl          = new_sl_price
-            print(f"  [EX] SL moved to {new_sl_price} ({reason})")
-            tg(f"🔒 <b>SL moved</b> — {trade.symbol}\n{reason}: SL → {_fp(new_sl_price)}")
-        except Exception as e:
-            print(f"  [EX] SL move failed: {e}")
-
     def _handle_tp1(self, trade: ActiveTrade):
         """TP1 hit: move SL to break-even."""
-        """TP1 hit (25% closed): move SL to break-even."""
         print(f"  [EX] TP1 hit on {trade.symbol}")
 
         # Cancel old SL, place new SL at break-even
@@ -1001,28 +952,21 @@ class TradeExecutor:
         current_price = self.client.get_price(trade.symbol)
         partial_pnl   = self._calc_partial_pnl(
             trade, current_price, trade.size_tp1)
-        partial_pnl   = self._calc_partial_pnl(trade, current_price, trade.size_tp1)
         trade.realised_pnl += partial_pnl
 
-        # Move SL to break-even — now playing with house money
-        self._move_sl(trade, trade.entry_price, "TP1 hit → break-even")
         tg(self._fmt_tp1(trade, current_price, partial_pnl))
 
     def _handle_tp2(self, trade: ActiveTrade, pos: dict):
         """TP2 hit: runner is active."""
-        """TP2 hit (35% closed): move SL to TP1 level — runner flies free."""
         print(f"  [EX] TP2 hit on {trade.symbol}")
         trade.tp2_hit = True
 
         current_price = self.client.get_price(trade.symbol)
         partial_pnl   = self._calc_partial_pnl(
             trade, current_price, trade.size_tp2)
-        partial_pnl   = self._calc_partial_pnl(trade, current_price, trade.size_tp2)
         trade.realised_pnl += partial_pnl
 
         # TP3 is already on exchange — just update state
-        # Move SL to TP1 level — locked in profit, runner targeting TP3
-        self._move_sl(trade, trade.tp1, "TP2 hit → SL to TP1")
         tg(self._fmt_tp2(trade, current_price, partial_pnl))
 
     def _handle_close(self, trade: ActiveTrade):
