@@ -250,6 +250,24 @@ class BitgetClient:
             print(f"  set_margin_mode error: {e}")
             return False
 
+    def place_limit_order(self, symbol: str, side: str, size: float,
+                          price: float, reduce_only: bool = False,
+                          client_oid: str = None) -> dict:
+        sym_info    = self.get_symbol_info(symbol)
+        price_place = int(sym_info.get("pricePlace", 4))
+        body = {"symbol": _bg_symbol(symbol), "productType": PRODUCT_TYPE,
+                "marginMode": MARGIN_MODE, "marginCoin": MARGIN_COIN,
+                "size": _fmt_size(size),
+                "price": f"{price:.{price_place}f}",
+                "side": side,
+                "orderType": "limit",
+                "force": "gtc"}
+        if reduce_only:
+            body["reduceOnly"] = "YES"
+        if client_oid:
+            body["clientOid"] = client_oid
+        return self._request("POST", "/api/v2/mix/order/place-order", body=body)
+
     def place_market_order(self, symbol: str, side: str, size: float,
                            reduce_only: bool = False, client_oid: str = None) -> dict:
         body = {"symbol": _bg_symbol(symbol), "productType": PRODUCT_TYPE,
@@ -575,13 +593,67 @@ class TradeExecutor:
             self.client.set_leverage(symbol, leverage, hold_side)
             time.sleep(0.3)
 
-            # Step 2: Entry
-            entry_side = "buy" if direction == "LONG" else "sell"
-            oid        = _client_oid("entry")
-            order      = self.client.place_market_order(symbol, entry_side, qty, client_oid=oid)
-            order_id   = order.get("orderId", "")
-            time.sleep(1.5)
-            actual_price = self._get_fill_price(symbol, order_id) or entry
+            # Step 2: Entry — try limit order 0.3% better first, fall back to market
+            entry_side   = "buy" if direction == "LONG" else "sell"
+            # Limit price: 0.3% below market for longs (better fill), above for shorts
+            limit_offset = 0.003  # 0.3%
+            if direction == "LONG":
+                limit_price = round(entry * (1 - limit_offset), price_place)
+            else:
+                limit_price = round(entry * (1 + limit_offset), price_place)
+
+            order_id   = ""
+            actual_price = None
+            try:
+                oid   = _client_oid("entry_lim")
+                lim_order = self.client.place_limit_order(
+                    symbol, entry_side, qty, limit_price, client_oid=oid)
+                lim_id = lim_order.get("orderId", "") if lim_order else ""
+                print(f"  [EX] Limit order placed at {limit_price} (0.3% better)")
+
+                # Wait up to 90 seconds for fill
+                for _wait in range(9):
+                    time.sleep(10)
+                    fill = self._get_fill_price(symbol, lim_id)
+                    if fill:
+                        actual_price = fill
+                        order_id = lim_id
+                        print(f"  [EX] Limit filled at {actual_price} ✅")
+                        break
+                    # Check if order still open
+                    try:
+                        status = self.client._request("GET",
+                            "/api/v2/mix/order/detail",
+                            params={"symbol": _bg_symbol(symbol),
+                                    "productType": PRODUCT_TYPE,
+                                    "orderId": lim_id})
+                        if status.get("status") in ("cancelled", "full_fill", "filled"):
+                            break
+                    except Exception:
+                        pass
+
+                if not actual_price:
+                    # Cancel limit and fall back to market
+                    try:
+                        self.client._request("POST", "/api/v2/mix/order/cancel-order",
+                            body={"symbol": _bg_symbol(symbol),
+                                  "productType": PRODUCT_TYPE,
+                                  "orderId": lim_id})
+                        print(f"  [EX] Limit not filled — falling back to market")
+                    except Exception:
+                        pass
+                    raise Exception("limit_not_filled")
+
+            except Exception as _lim_e:
+                # Market order fallback
+                if str(_lim_e) != "limit_not_filled":
+                    print(f"  [EX] Limit order failed ({_lim_e}) — using market")
+                oid   = _client_oid("entry")
+                order = self.client.place_market_order(symbol, entry_side, qty, client_oid=oid)
+                order_id = order.get("orderId", "")
+                time.sleep(1.5)
+                actual_price = self._get_fill_price(symbol, order_id) or entry
+                print(f"  [EX] Market order filled at {actual_price}")
 
             # Read actual leverage from position
             try:
@@ -745,11 +817,14 @@ class TradeExecutor:
         partial_pnl   = self._calc_partial_pnl(trade, current_price, trade.size_tp2)
         trade.realised_pnl += partial_pnl
 
-        # Cancel fixed SL and place native trailing stop (1.5% callback)
+        # Cancel fixed SL and place native trailing stop
+        # Callback % scaled to volatility: high ATR → wider trail
         try:
+            atr_pct = abs(trade.tp1 - trade.entry_price) / trade.entry_price * 100 / TP1_MULT if TP1_MULT > 0 else 1.5
+            callback_pct = max(1.0, min(3.0, atr_pct * 0.8))  # 1–3% range
             self.client.cancel_tpsl_orders(trade.symbol)
             time.sleep(0.4)
-            self._place_trailing_stop(trade, current_price, callback_pct=1.5)
+            self._place_trailing_stop(trade, current_price, callback_pct=round(callback_pct, 1))
         except Exception as e:
             print(f"  [EX] Trailing stop failed ({e}) — falling back to fixed SL at TP1")
             self._move_sl(trade, trade.tp1, "TP2 fallback → SL to TP1")
