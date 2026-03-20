@@ -56,7 +56,7 @@ MAX_PRICE_CHANGE = 25.0       # Ignore pumped/rugged coins already >25%
 MIN_TRADES       = 1_000      # Min 24h trade count — real liquidity check
 
 # ── Signal quality gates ──
-MIN_SCORE        = 7.5        # Quality floor — high conviction signals only
+MIN_SCORE        = 6.5        # Quality floor — high conviction signals only
 
 # Correlation groups — max 1 open position per group at a time
 CORR_GROUPS = [
