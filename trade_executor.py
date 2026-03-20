@@ -454,9 +454,39 @@ class TradeExecutor:
                 size      = float(p.get("total", 0))
                 entry     = float(p.get("averageOpenPrice") or p.get("openPriceAvg") or 0)
                 if size > 0 and sym_norm not in self.active_trades:
+                    # Try to read existing TP/SL orders from Bitget
+                    rec_sl, rec_tp1, rec_tp2 = 0.0, 0.0, 0.0
+                    try:
+                        orders = self.client._request("GET",
+                            "/api/v2/mix/order/orders-plan-pending",
+                            params={"symbol": p.get("symbol",""),
+                                    "productType": PRODUCT_TYPE})
+                        if isinstance(orders, list):
+                            for o in orders:
+                                ptype = o.get("planType","")
+                                tprice = float(o.get("triggerPrice", 0) or 0)
+                                if ptype == "loss_plan" and tprice > 0:
+                                    rec_sl = tprice
+                                elif ptype == "profit_plan" and tprice > 0:
+                                    if rec_tp1 == 0:
+                                        rec_tp1 = tprice
+                                    else:
+                                        rec_tp2 = tprice
+                    except Exception:
+                        pass
+                    # Estimate TP2 from ATR if not found (1.5x SL distance from entry)
+                    if rec_tp1 == 0 and rec_sl > 0 and entry > 0:
+                        sl_dist = abs(entry - rec_sl)
+                        if direction == "LONG":
+                            rec_tp1 = round(entry + sl_dist * (TP1_MULT / SL_MULT), 8)
+                            rec_tp2 = round(entry + sl_dist * (TP2_MULT / SL_MULT), 8)
+                        else:
+                            rec_tp1 = round(entry - sl_dist * (TP1_MULT / SL_MULT), 8)
+                            rec_tp2 = round(entry - sl_dist * (TP2_MULT / SL_MULT), 8)
                     trade = ActiveTrade(
                         symbol=sym_norm, direction=direction, entry_price=entry,
-                        size_total=size, sl=0.0, tp1=0.0, tp2=0.0, tp3=0.0,
+                        size_total=size, sl=rec_sl, tp1=rec_tp1, tp2=rec_tp2,
+                        tp3=0.0,
                         leverage=int(p.get("leverage", 10)), risk_usd=0.0,
                         score=0.0, session="RECOVERED", confidence="recovered",
                         entry_equity=self.client.get_total_equity(),
@@ -658,15 +688,17 @@ class TradeExecutor:
             if current_price <= 0:
                 current_price = self.client.get_price(trade.symbol)
 
-            # TP1 by price
-            if not trade.tp1_hit and current_price > 0:
-                tp1_hit = (trade.direction == "LONG"  and current_price >= trade.tp1) or                           (trade.direction == "SHORT" and current_price <= trade.tp1)
+            # TP1 by price — only if tp1 level is valid (>0)
+            if not trade.tp1_hit and current_price > 0 and trade.tp1 > 0:
+                tp1_hit = (trade.direction == "LONG"  and current_price >= trade.tp1) or \
+                          (trade.direction == "SHORT" and current_price <= trade.tp1)
                 if tp1_hit:
                     self._handle_tp1(trade)
 
-            # TP2 by price
-            elif trade.tp1_hit and not trade.tp2_hit and current_price > 0:
-                tp2_hit = (trade.direction == "LONG"  and current_price >= trade.tp2) or                           (trade.direction == "SHORT" and current_price <= trade.tp2)
+            # TP2 by price — only if tp2 level is valid (>0)
+            elif trade.tp1_hit and not trade.tp2_hit and current_price > 0 and trade.tp2 > 0:
+                tp2_hit = (trade.direction == "LONG"  and current_price >= trade.tp2) or \
+                          (trade.direction == "SHORT" and current_price <= trade.tp2)
                 if tp2_hit:
                     self._handle_tp2(trade, pos)
 
