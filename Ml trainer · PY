@@ -1,0 +1,285 @@
+"""
+╔══════════════════════════════════════════════════════════════╗
+║   ML TRAINER — Scheduled retraining service                  ║
+║   Runs on Railway as a separate worker                       ║
+║   Retrains every 6h, updates model + pushes config changes   ║
+╚══════════════════════════════════════════════════════════════╝
+
+Railway setup:
+  - Add as second service in same Railway project
+  - Set START_COMMAND: python ml_trainer.py
+  - Shares same volume as scanner (for SQLite DB + model file)
+  - Environment vars: same as scanner + GITHUB_TOKEN + GITHUB_REPO
+"""
+
+import os, sys, time, json, subprocess, threading
+from datetime import datetime, timezone
+
+sys.path.insert(0, ".")
+from ml_data_store import get_training_data, get_stats, record_model_version
+from ml_engine     import train, reload_model, FEATURE_NAMES, MIN_SAMPLES
+
+# ── Config ────────────────────────────────────────────────
+RETRAIN_INTERVAL  = int(os.getenv("RETRAIN_INTERVAL",  str(3600 * 6)))  # 6h
+MIN_NEW_TRADES    = int(os.getenv("MIN_NEW_TRADES",     "10"))
+LOOKBACK_DAYS     = int(os.getenv("LOOKBACK_DAYS",      "90"))
+GITHUB_TOKEN      = os.getenv("GITHUB_TOKEN", "")
+GITHUB_REPO       = os.getenv("GITHUB_REPO",  "")   # e.g. "username/trading-bot"
+TELEGRAM_TOKEN    = os.getenv("TELEGRAM_TOKEN",  "")
+TELEGRAM_CHAT_ID  = os.getenv("TELEGRAM_CHAT_ID","")
+AUTO_UPDATE_CONFIG= os.getenv("AUTO_UPDATE_CONFIG", "true").lower() == "true"
+
+# Parameter scan: run after every 3rd retrain
+PARAM_SCAN_EVERY  = 3
+_retrain_count    = 0
+
+def tg(msg: str):
+    """Send Telegram notification."""
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        print(f"[TG] {msg}")
+        return
+    try:
+        import requests
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": msg,
+                  "parse_mode": "HTML"},
+            timeout=10)
+    except Exception:
+        pass
+
+# ── Parameter optimiser ───────────────────────────────────
+def run_parameter_scan(records: list) -> dict:
+    """
+    Grid search over key parameters using historical labeled data.
+    Returns best parameter set.
+    """
+    print("  [SCAN] Running parameter grid search...")
+
+    from ml_engine import extract_features
+    import numpy as np
+
+    best_score  = -999
+    best_params = {}
+
+    # Focused scan ranges (narrow based on what we know works)
+    for min_score in [5.0, 5.5, 6.0, 6.5, 7.0]:
+        for sl_mult in [1.0, 1.2, 1.5, 1.8]:
+            for tp2_mult in [2.5, 3.0, 3.5, 4.0]:
+                for min_rr in [1.5, 1.8, 2.0, 2.5]:
+                    # Filter records by these params
+                    filtered = [r for r in records
+                                if r["score"] >= min_score
+                                and r["rr"]   >= min_rr]
+                    if len(filtered) < 20:
+                        continue
+
+                    labels  = [r["label"] for r in filtered]
+                    win_rate = sum(labels) / len(labels) if labels else 0
+                    avg_r    = sum(r.get("r_multiple", 0) or 0
+                                  for r in filtered) / len(filtered)
+
+                    # Score = expectancy * win_rate (penalise low sample count)
+                    n_penalty = min(1.0, len(filtered) / 100)
+                    expectancy = avg_r * n_penalty
+
+                    if expectancy > best_score:
+                        best_score  = expectancy
+                        best_params = {
+                            "min_score": min_score,
+                            "sl_mult":   sl_mult,
+                            "tp2_mult":  tp2_mult,
+                            "min_rr":    min_rr,
+                            "win_rate":  win_rate,
+                            "avg_r":     avg_r,
+                            "n":         len(filtered),
+                            "expectancy":expectancy,
+                        }
+
+    print(f"  [SCAN] Best params: {best_params}")
+    return best_params
+
+def apply_params_to_bot(params: dict, current_stats: dict) -> bool:
+    """
+    Update scanner config with optimised parameters.
+    Writes to a JSON config file that crypto_scanner_bot.py reads on startup.
+    Also optionally commits to GitHub.
+    """
+    config_path = os.getenv("ML_CONFIG_PATH", "/app/ml_config.json")
+
+    config = {
+        "version":         f"auto_{int(time.time())}",
+        "ts_updated":      time.time(),
+        "source":          "ml_trainer_auto",
+        "MIN_SCORE":       params.get("min_score",  5.5),
+        "MIN_RR":          params.get("min_rr",     1.8),
+        "SL_MULT":         params.get("sl_mult",    1.5),
+        "TP2_MULT":        params.get("tp2_mult",   3.5),
+        "performance": {
+            "win_rate":    params.get("win_rate",   0),
+            "avg_r":       params.get("avg_r",      0),
+            "n_trades":    params.get("n",          0),
+            "expectancy":  params.get("expectancy", 0),
+        },
+        "model_stats": current_stats,
+    }
+
+    try:
+        with open(config_path, "w") as f:
+            json.dump(config, f, indent=2)
+        print(f"  [CFG] Config written to {config_path}")
+        return True
+    except Exception as e:
+        print(f"  [CFG] Config write failed: {e}")
+        return False
+
+def push_to_github(model_stats: dict, param_stats: dict):
+    """
+    Commit updated ml_config.json to GitHub so Railway auto-deploys.
+    Only runs if GITHUB_TOKEN and GITHUB_REPO are set.
+    """
+    if not GITHUB_TOKEN or not GITHUB_REPO:
+        print("  [GH] No GitHub credentials — skipping push")
+        return
+
+    try:
+        import requests
+        config_path = os.getenv("ML_CONFIG_PATH", "/app/ml_config.json")
+
+        with open(config_path) as f:
+            content = f.read()
+
+        import base64
+        encoded = base64.b64encode(content.encode()).decode()
+
+        # Get current file SHA (needed for update)
+        api_base = f"https://api.github.com/repos/{GITHUB_REPO}/contents/ml_config.json"
+        headers  = {
+            "Authorization": f"token {GITHUB_TOKEN}",
+            "Accept":        "application/vnd.github.v3+json"
+        }
+        r = requests.get(api_base, headers=headers, timeout=10)
+        sha = r.json().get("sha", "") if r.ok else ""
+
+        # Commit
+        payload = {
+            "message": (f"🤖 ML auto-update: AUC={model_stats.get('val_auc',0):.3f} "
+                       f"WR={param_stats.get('win_rate',0)*100:.0f}%"),
+            "content": encoded,
+        }
+        if sha:
+            payload["sha"] = sha
+
+        r2 = requests.put(api_base, headers=headers,
+                          json=payload, timeout=15)
+        if r2.ok:
+            print(f"  [GH] ✅ Pushed ml_config.json to {GITHUB_REPO}")
+        else:
+            print(f"  [GH] Push failed: {r2.status_code} {r2.text[:200]}")
+
+    except Exception as e:
+        print(f"  [GH] GitHub push error: {e}")
+
+# ── Main training loop ─────────────────────────────────────
+def retrain_cycle():
+    global _retrain_count
+    _retrain_count += 1
+
+    print(f"\n{'='*60}")
+    print(f"  ML RETRAIN CYCLE #{_retrain_count}")
+    print(f"  {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
+    print(f"{'='*60}")
+
+    # 1. Load training data
+    records = get_training_data(lookback_days=LOOKBACK_DAYS)
+    db_stats = get_stats()
+    print(f"  [DATA] {len(records)} labeled trades "
+          f"(total DB: {db_stats.get('total',0)}, "
+          f"open: {db_stats.get('open',0)})")
+
+    if len(records) < MIN_SAMPLES:
+        print(f"  [SKIP] Need {MIN_SAMPLES} samples, have {len(records)}")
+        return False
+
+    # 2. Train model
+    result = train(records, version=f"v{_retrain_count}_{int(time.time())}")
+    if result is None or not result.get("saved"):
+        print("  [SKIP] Model not saved (insufficient quality)")
+        return False
+
+    # 3. Hot-reload the model in the scanner process
+    # (they share the same file system on Railway volume)
+    reload_model()
+    print("  [ML] ✅ Model hot-reloaded")
+
+    # 4. Record to DB
+    record_model_version(
+        version=result["version"],
+        n_samples=result["n_samples"],
+        val_auc=result["val_auc"],
+        val_accuracy=result["val_acc"],
+        feature_names=FEATURE_NAMES,
+        params={"model_type": result.get("model_type","")},
+        notes=f"retrain #{_retrain_count}"
+    )
+
+    # 5. Parameter scan every Nth retrain
+    param_stats = {}
+    if _retrain_count % PARAM_SCAN_EVERY == 0:
+        param_stats = run_parameter_scan(records)
+        if param_stats and AUTO_UPDATE_CONFIG:
+            applied = apply_params_to_bot(param_stats, result)
+            if applied and GITHUB_TOKEN:
+                push_to_github(result, param_stats)
+
+    # 6. Telegram summary
+    win_rate  = db_stats.get("wins", 0) / max(db_stats.get("total", 1), 1) * 100
+    avg_r     = db_stats.get("avg_r") or 0
+    msg = (
+        f"🤖 <b>ML Model Retrained</b>\n\n"
+        f"Version: {result['version']}\n"
+        f"Samples: {result['n_samples']}\n"
+        f"AUC: <b>{result['val_auc']:.3f}</b>  "
+        f"Acc: {result['val_acc']:.1%}\n\n"
+        f"📊 Live performance:\n"
+        f"Win rate: <b>{win_rate:.0f}%</b>  "
+        f"Avg R: <b>{avg_r:.2f}</b>\n"
+        f"Total trades: {db_stats.get('total',0)}\n"
+    )
+    if param_stats:
+        msg += (
+            f"\n⚙️ Optimal params updated:\n"
+            f"MIN_SCORE: {param_stats.get('min_score')}\n"
+            f"SL_MULT:   {param_stats.get('sl_mult')}\n"
+            f"TP2_MULT:  {param_stats.get('tp2_mult')}\n"
+            f"MIN_RR:    {param_stats.get('min_rr')}\n"
+        )
+    tg(msg)
+    print(f"  [ML] Retrain complete ✅")
+    return True
+
+def run():
+    print("🤖 ML Trainer starting...")
+    print(f"   Retrain interval: {RETRAIN_INTERVAL//3600}h")
+    print(f"   Min samples: {MIN_SAMPLES}")
+    print(f"   Lookback: {LOOKBACK_DAYS} days")
+    print(f"   Auto config update: {AUTO_UPDATE_CONFIG}")
+    print(f"   GitHub push: {'enabled' if GITHUB_TOKEN else 'disabled'}")
+
+    # Initial retrain attempt
+    try:
+        retrain_cycle()
+    except Exception as e:
+        print(f"  Initial retrain error: {e}")
+
+    # Main loop
+    while True:
+        time.sleep(RETRAIN_INTERVAL)
+        try:
+            retrain_cycle()
+        except Exception as e:
+            print(f"  Retrain error: {e}")
+            tg(f"⚠️ ML Trainer error: {str(e)[:200]}")
+
+if __name__ == "__main__":
+    run()
