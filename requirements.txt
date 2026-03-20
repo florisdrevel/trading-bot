@@ -1,6 +1,6 @@
 ccxt
 pandas
-pandas_ta
+pandas-ta
 requests
 python-dotenv
 xgboost
