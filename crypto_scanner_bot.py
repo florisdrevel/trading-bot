@@ -178,7 +178,7 @@ MACRO_EVENTS = [
 ]
 
 # ── Scan loop: process all qualifying coins then immediately restart ──
-CYCLE_PAUSE      = 2         # Seconds between full cycles (nearly continuous)
+# CYCLE_PAUSE removed — scanner runs continuously with zero pause
 
 STABLECOIN_BLACKLIST = {
     "USDT","USDC","BUSD","TUSD","DAI","FRAX","USDP","GUSD","LUSD","MIM",
@@ -1839,7 +1839,7 @@ class Scanner:
                     send_telegram(f"⚠️ Executor error on {sig.symbol}:\n{_ex}")
             # Register as open trade (auto-expires after 48h via cleanup)
             guard.add_trade(sig.symbol, RISK_PER_TRADE * 100, sig.direction)  # 1% per trade
-            time.sleep(0.35)
+            pass  # no inter-signal delay
 
         # Auto-cleanup stale open trades (>48h)
         stale = [sym for sym, t in guard.open_trades.items()
@@ -1899,7 +1899,7 @@ class Scanner:
             except Exception as e:
                 print(f"Cycle error: {e}")
                 time.sleep(5)
-            time.sleep(CYCLE_PAUSE)
+            pass  # no pause — next cycle starts immediately
 
 
 # ──────────────────────────────────────────────
