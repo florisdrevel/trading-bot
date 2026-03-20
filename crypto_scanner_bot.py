@@ -1776,15 +1776,15 @@ class Scanner:
             # Reset flag when risk clears
             self._risk_warned = False
 
-        # ── Send TOP 2 signals only (ranked by score) ──────
-        # Full universe scanned, all signals ranked, best 2 executed
-        MAX_TRADES_PER_CYCLE = 2
+        # ── Execute best signals up to MAX_OPEN_POSITIONS ──────
+        # Full universe scanned, ranked by score/ML prob
+        # Execute up to MAX_OPEN_POSITIONS per cycle — executor enforces the cap
+        MAX_TRADES_PER_CYCLE = MAX_OPEN_POSITIONS  # up to 5 per cycle
         executed_this_cycle  = 0
 
-        if len(new_alerts) > MAX_TRADES_PER_CYCLE:
-            print(f"  [RANK] {len(new_alerts)} signals found — executing top {MAX_TRADES_PER_CYCLE} by score")
+        if new_alerts:
             scores = ', '.join(f"{s.symbol}({s.score:.1f})" for s in new_alerts[:5])
-            print(f"  [RANK] Top signals: {scores}")
+            print(f"  [RANK] {len(new_alerts)} signals — top: {scores}")
 
         for i, sig in enumerate(new_alerts, 1):
             if executed_this_cycle >= MAX_TRADES_PER_CYCLE:
