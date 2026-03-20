@@ -706,15 +706,68 @@ class TradeExecutor:
         tg(self._fmt_tp1(trade, current_price, partial_pnl))
 
     def _handle_tp2(self, trade: ActiveTrade, pos: dict):
-        """TP2 hit (35% closed): move SL to TP1 level — runner flies free."""
+        """TP2 hit: cancel fixed SL, place native Bitget trailing stop on runner."""
         print(f"  [EX] TP2 hit on {trade.symbol}")
         trade.tp2_hit = True
         current_price = self.client.get_price(trade.symbol)
         partial_pnl   = self._calc_partial_pnl(trade, current_price, trade.size_tp2)
         trade.realised_pnl += partial_pnl
-        # Move SL to TP1 level — locked in profit, runner targeting TP3
-        self._move_sl(trade, trade.tp1, "TP2 hit → SL to TP1")
+
+        # Cancel fixed SL and place native trailing stop (1.5% callback)
+        try:
+            self.client.cancel_tpsl_orders(trade.symbol)
+            time.sleep(0.4)
+            self._place_trailing_stop(trade, current_price, callback_pct=1.5)
+        except Exception as e:
+            print(f"  [EX] Trailing stop failed ({e}) — falling back to fixed SL at TP1")
+            self._move_sl(trade, trade.tp1, "TP2 fallback → SL to TP1")
+
         tg(self._fmt_tp2(trade, current_price, partial_pnl))
+
+    def _place_trailing_stop(self, trade: ActiveTrade, current_price: float,
+                              callback_pct: float = 1.5):
+        """
+        Place a native Bitget trailing stop using planType=moving_plan.
+        callback_pct: how far price must pull back from peak to trigger (e.g. 1.5 = 1.5%)
+        The stop follows price automatically on Bitget's servers — no polling needed.
+        """
+        sym      = _bg_symbol(trade.symbol)
+        hold_side = "buy" if trade.direction == "LONG" else "sell"
+
+        # Get remaining position size
+        try:
+            pos      = self.client.get_position(trade.symbol)
+            rem_size = float(pos.get("contracts") or pos.get("total") or trade.size_total)
+        except Exception:
+            rem_size = trade.size_total * 0.4  # estimate runner size
+
+        # Format size
+        try:
+            sym_info  = self.client.get_symbol_info(trade.symbol)
+            vol_place = int(sym_info.get("volumePlace", 2))
+            size_str  = f"{rem_size:.{vol_place}f}"
+        except Exception:
+            size_str  = str(round(rem_size, 2))
+
+        body = {
+            "symbol":        sym,
+            "productType":   PRODUCT_TYPE,
+            "marginCoin":    MARGIN_COIN,
+            "planType":      "moving_plan",
+            "triggerPrice":  _fmt_price(current_price),
+            "triggerType":   "mark_price",
+            "callbackRatio": f"{callback_pct / 100:.4f}",  # 1.5% → "0.0150"
+            "holdSide":      hold_side,
+            "size":          size_str,
+        }
+        print(f"  [EX] Placing trailing stop: {callback_pct}% callback on {sym} size={size_str}")
+        result = self.client._request("POST",
+                                      "/api/v2/mix/order/place-tpsl-order",
+                                      body=body)
+        print(f"  [EX] Trailing stop placed ✅")
+        tg(f"🎯 <b>Trailing stop active — {trade.symbol}</b>\n"
+           f"Callback: <b>{callback_pct}%</b> from peak\n"
+           f"Follows price automatically on Bitget")
 
 
     def _handle_close(self, trade: ActiveTrade):
