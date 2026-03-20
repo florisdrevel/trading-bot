@@ -745,29 +745,13 @@ class TradeExecutor:
                 tg(f"🚨 <b>TRADE CLOSED — SL could not be placed</b>\n{symbol} closed to protect capital.")
                 return False
 
-            # Step 4: Multi-TP system
-            # TP1 (25%) → exchange order → on hit: SL moves to break-even
-            # TP2 (35%) → price-monitored  → on hit: SL moves to TP1 level
-            # TP3 (40%) → runner           → let it fly to fractal target
+            # Step 4: No exchange TP orders needed
+            # Bot monitors price and closes partials via market orders directly
+            # Only SL is on exchange (already placed above)
             tp1_order_id = ""
             tp2_order_id = ""
-            tp1_qty = round(qty * TP1_CLOSE_PCT, 6)
-            try:
-                tp1_oid   = _client_oid("tp1")
-                tp1_order = self.client.place_tp_order(
-                    symbol, tp1_qty, tp1, hold_side, client_oid=tp1_oid)
-                tp1_order_id = tp1_order.get("orderId", "") if tp1_order else ""
-                print(f"  [EX] TP1 placed at {tp1} (25%): {tp1_order_id}")
-            except Exception as _tp1_e:
-                print(f"  [EX] TP1 failed (non-critical): {_tp1_e}")
-                try:
-                    tp2_oid   = _client_oid("tp2")
-                    tp2_order = self.client.place_tp_order(
-                        symbol, qty, tp2, hold_side, client_oid=tp2_oid)
-                    tp2_order_id = tp2_order.get("orderId", "") if tp2_order else ""
-                    print(f"  [EX] Fallback TP2 placed at {tp2}")
-                except Exception as _tp2_e:
-                    print(f"  [EX] TP2 fallback also failed: {_tp2_e}")
+            print(f"  [EX] TP levels set: TP1={_fp(tp1)} TP2={_fp(tp2)} TP3={_fp(tp3)}")
+            print(f"  [EX] Monitor will close 25%@TP1, 35%@TP2, trail remainder")
 
             # Record trade
             trade = ActiveTrade(
@@ -855,20 +839,62 @@ class TradeExecutor:
             print(f"  [EX] SL move failed: {e}")
 
     def _handle_tp1(self, trade: ActiveTrade):
-        """TP1 hit (25% closed): move SL to break-even."""
+        """TP1 hit: close 25% via market order, move SL to break-even."""
         print(f"  [EX] TP1 hit on {trade.symbol}")
         trade.tp1_hit = True
         current_price = self.client.get_price(trade.symbol)
-        partial_pnl   = self._calc_partial_pnl(trade, current_price, trade.size_tp1)
+
+        # Actually close 25% on exchange via market order
+        close_side = "sell" if trade.direction == "LONG" else "buy"
+        try:
+            sym_info  = self.client.get_symbol_info(trade.symbol)
+            vol_place = int(sym_info.get("volumePlace", 2))
+            close_qty = round(trade.size_tp1, vol_place)
+            min_size  = float(sym_info.get("minTradeNum", 0.001))
+            if close_qty >= min_size:
+                self.client.place_market_order(
+                    trade.symbol, close_side, close_qty,
+                    reduce_only=True, client_oid=_client_oid("tp1_close"))
+                print(f"  [EX] TP1 closed {close_qty} {trade.symbol} at market")
+            else:
+                print(f"  [EX] TP1 qty {close_qty} below min {min_size} — skipping partial")
+        except Exception as e:
+            print(f"  [EX] TP1 close error: {e}")
+
+        partial_pnl = self._calc_partial_pnl(trade, current_price, trade.size_tp1)
         trade.realised_pnl += partial_pnl
+
+        # Move SL to break-even
         self._move_sl(trade, trade.entry_price, "TP1 hit → break-even")
-        tg(self._fmt_tp1(trade, current_price, partial_pnl))
+
+        sign = "+" if partial_pnl >= 0 else ""
+        tg(f"✅ <b>TP1 HIT — {trade.symbol}</b>\n"
+           f"Closed 25% @ {_fp(current_price)}\n"
+           f"Partial: ${sign}{partial_pnl:.2f}\n"
+           f"SL → break-even {_fp(trade.entry_price)}\n"
+           f"<i>{_now()}</i>")
 
     def _handle_tp2(self, trade: ActiveTrade, pos: dict):
-        """TP2 hit: cancel fixed SL, place native Bitget trailing stop on runner."""
+        """TP2 hit: close 35% via market order, activate trailing stop on runner."""
         print(f"  [EX] TP2 hit on {trade.symbol}")
         trade.tp2_hit = True
         current_price = self.client.get_price(trade.symbol)
+
+        # Actually close 35% on exchange via market order
+        close_side = "sell" if trade.direction == "LONG" else "buy"
+        try:
+            sym_info  = self.client.get_symbol_info(trade.symbol)
+            vol_place = int(sym_info.get("volumePlace", 2))
+            close_qty = round(trade.size_tp2, vol_place)
+            min_size  = float(sym_info.get("minTradeNum", 0.001))
+            if close_qty >= min_size:
+                self.client.place_market_order(
+                    trade.symbol, close_side, close_qty,
+                    reduce_only=True, client_oid=_client_oid("tp2_close"))
+                print(f"  [EX] TP2 closed {close_qty} {trade.symbol} at market")
+        except Exception as e:
+            print(f"  [EX] TP2 close error: {e}")
+
         partial_pnl   = self._calc_partial_pnl(trade, current_price, trade.size_tp2)
         trade.realised_pnl += partial_pnl
 
