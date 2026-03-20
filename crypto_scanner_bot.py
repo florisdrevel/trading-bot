@@ -44,8 +44,8 @@ except ImportError:
 # ──────────────────────────────────────────────
 #  ⚙️  CONFIGURATION
 # ──────────────────────────────────────────────
-TOP_N_COINS      = 75       # Coins ranked by 24h volume
-WORKERS          = 12        # Parallel threads for coin analysis
+TOP_N_COINS      = 150      # Expanded universe — more candidates = better picks
+WORKERS          = 20        # More threads for larger universe
 SYMBOL_REFRESH   = 1800      # Re-rank coins every 30 min (seconds)
 HEARTBEAT_EVERY  = 3600      # Telegram status ping interval (seconds)
 
@@ -104,7 +104,7 @@ SIGNAL_TIERS = [
 ]
 
 # ── Alert dedup: same coin+direction silent for this many seconds ──
-ALERT_COOLDOWN   = 14400     # 4 hours
+ALERT_COOLDOWN   = 7200      # 2 hours — allows re-entry in strong trends
 
 # ══════════════════════════════════════════════════════
 #  RISK GUARD PARAMETERS  — all four hard rules
@@ -774,12 +774,12 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
         else:                  short_pts += 0.8; reasons_s.append("Price < EMA200(1h)")
 
     if ema200_4h > 0:
-        if price > ema200_4h: long_pts  += 1.0; reasons_l.append("Price > EMA200(4h)")
-        else:                  short_pts += 1.0; reasons_s.append("Price < EMA200(4h)")
+        if price > ema200_4h: long_pts  += 1.4; reasons_l.append("Price > EMA200(4h)")
+        else:                  short_pts += 1.4; reasons_s.append("Price < EMA200(4h)")
 
     if ema50_1d > 0:
-        if price > ema50_1d:  long_pts  += 1.2; reasons_l.append("Price > EMA50(Daily)")
-        else:                  short_pts += 1.2; reasons_s.append("Price < EMA50(Daily)")
+        if price > ema50_1d:  long_pts  += 1.6; reasons_l.append("Price > EMA50(Daily)")
+        else:                  short_pts += 1.6; reasons_s.append("Price < EMA50(Daily)")
 
     # EMA 20/50 cross on 1h (shorter-term momentum alignment)
     if ema20_1h > 0 and ema50_1h > 0:
@@ -877,9 +877,9 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     squeeze_firing = sq_off_cur and sq_on_prev
     if squeeze_firing:
         if mh1 > 0:
-            long_pts += 0.8; long_confirms += 1; reasons_l.append("TTM Squeeze released LONG")
+            long_pts += 1.2; long_confirms += 1; reasons_l.append("TTM Squeeze released LONG")
         else:
-            short_pts += 0.8; short_confirms += 1; reasons_s.append("TTM Squeeze released SHORT")
+            short_pts += 1.2; short_confirms += 1; reasons_s.append("TTM Squeeze released SHORT")
 
     # Williams %R
     wr = _f(r1.get("willr"), -50.0)
@@ -897,7 +897,7 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     # ════════════════════════════════════════════
     # DECIDE DIRECTION + APPLY GATES
     # ════════════════════════════════════════════
-    TRUE_MAX_PTS = 11.9   # actual achievable max
+    TRUE_MAX_PTS = 15.0   # updated max with ADX bonus and reweighted indicators
     MIN_CONFIRMATIONS = 2  # need at least 2 confirmation indicators to agree
 
     if long_pts >= short_pts:
@@ -910,6 +910,19 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
         raw_pts    = short_pts
         confirms   = short_confirms
         reasons    = reasons_s
+
+    # ── Momentum filter: price must be moving in signal direction ──
+    # Check last 2 1h candles — are they closing in our direction?
+    if len(df1h) >= 3:
+        c1 = float(df1h["Close"].iloc[-1])
+        c2 = float(df1h["Close"].iloc[-2])
+        c3 = float(df1h["Close"].iloc[-3])
+        price_rising = c1 > c2 or c2 > c3   # at least 1 of last 2 closes up
+        price_falling = c1 < c2 or c2 < c3  # at least 1 of last 2 closes down
+        if direction == "LONG" and not price_rising:
+            return None   # stale long signal — price not cooperating
+        if direction == "SHORT" and not price_falling:
+            return None   # stale short signal — price not cooperating
 
     score = round(min(raw_pts / TRUE_MAX_PTS * 10, 10.0), 2)
 
@@ -951,12 +964,30 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     # ── Market Regime — adapt TP3 and risk to conditions ──────
     regime, adx, atr_mult, regime_reason = get_market_regime()
 
-    # Skip RANGING — trend signals in sideways market get stopped out
-    if regime == "RANGING":
-        return None
+    # Per-coin ADX regime — replaces blunt global BTC regime block
+    # ADX rising on THIS coin's 1h = trend is accelerating = bonus points
+    adx_1h     = _f(r1.get("adx"), 0)
+    adx_1h_prev= _f(df1h.iloc[-4].get("adx"), 0) if len(df1h) > 4 else adx_1h
+    adx_rising  = adx_1h > adx_1h_prev + 1.0
+    adx_strong  = adx_1h > 25
 
-    # Skip VOLATILE — risk not worth it
-    if regime == "VOLATILE" and atr_mult > 3.0:
+    if adx_strong and adx_rising:
+        # Coin is in strong accelerating trend — big bonus
+        long_pts  += 1.5; short_pts += 1.5
+        reasons_l.append(f"ADX strong+rising {adx_1h:.0f}↑")
+        reasons_s.append(f"ADX strong+rising {adx_1h:.0f}↑")
+    elif adx_strong:
+        # Strong trend but not accelerating — modest bonus
+        long_pts  += 0.8; short_pts += 0.8
+        reasons_l.append(f"ADX strong {adx_1h:.0f}")
+        reasons_s.append(f"ADX strong {adx_1h:.0f}")
+    elif adx_1h < 15:
+        # Very choppy — penalise but don't block (global regime handles hard blocks)
+        long_pts  = long_pts  * 0.7
+        short_pts = short_pts * 0.7
+
+    # Macro regime: skip VOLATILE spikes, allow RANGING with penalty already applied
+    if regime == "VOLATILE" and atr_mult > 2.5:
         return None
 
     reasons.append(f"Regime: {regime} ADX={adx:.0f}")
@@ -974,13 +1005,41 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     if regime == "RANGING":  _tp3_mult = TP2_MULT  # collapse TP3 into TP2
     elif regime == "VOLATILE": _tp3_mult = 3.0
 
+    # ── Structure-based SL: use nearest swing level within 2×ATR ──
+    # Falls back to ATR-based if no structure found nearby
+    atr_sl_long  = price - atr * SL_MULT
+    atr_sl_short = price + atr * SL_MULT
+
+    swing_lows_sl  = _fractal_lows(df1h, n=3)
+    swing_highs_sl = _fractal_highs(df1h, n=3)
+    max_sl_dist    = atr * 2.0   # never look further than 2×ATR for structure
+
     if direction == "LONG":
-        sl  = round(price - atr * SL_MULT,  8)
+        # Find nearest swing low BELOW price within 2×ATR
+        sl_candidates = [l for l in swing_lows_sl
+                         if l < price and (price - l) <= max_sl_dist
+                         and (price - l) >= atr * 0.5]  # min 0.5×ATR away
+        if sl_candidates:
+            struct_sl = max(sl_candidates) * 0.999  # 0.1% below structure
+            # Use structure SL if tighter than ATR SL (better R/R)
+            sl = round(struct_sl if struct_sl > atr_sl_long else atr_sl_long, 8)
+            if struct_sl > atr_sl_long:
+                reasons.append(f"SL @ swing low") if 'reasons' in dir() else None
+        else:
+            sl = round(atr_sl_long, 8)
         tp1 = round(price + atr * TP1_MULT, 8)
         tp2 = round(price + atr * TP2_MULT, 8)
         tp3 = round(price + atr * _tp3_mult, 8)
     else:
-        sl  = round(price + atr * SL_MULT,  8)
+        # Find nearest swing high ABOVE price within 2×ATR
+        sl_candidates = [h for h in swing_highs_sl
+                         if h > price and (h - price) <= max_sl_dist
+                         and (h - price) >= atr * 0.5]
+        if sl_candidates:
+            struct_sl = min(sl_candidates) * 1.001  # 0.1% above structure
+            sl = round(struct_sl if struct_sl < atr_sl_short else atr_sl_short, 8)
+        else:
+            sl = round(atr_sl_short, 8)
         tp1 = round(price - atr * TP1_MULT, 8)
         tp2 = round(price - atr * TP2_MULT, 8)
         tp3 = round(price - atr * _tp3_mult, 8)
