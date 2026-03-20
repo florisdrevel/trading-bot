@@ -171,6 +171,18 @@ class BitgetClient:
                 raise Exception(f"Network error: {e}")
         raise Exception("Max retries exceeded")
 
+    def get_funding_rate(self, symbol: str) -> float:
+        """Get current funding rate for symbol. Returns 8h rate as decimal."""
+        try:
+            sym = _bg_symbol(symbol)
+            data = self._request("GET", "/api/v2/mix/market/current-fund-rate",
+                                  params={"symbol": sym, "productType": PRODUCT_TYPE})
+            if isinstance(data, list) and data:
+                return float(data[0].get("fundingRate", 0) or 0)
+            return float(data.get("fundingRate", 0) or 0)
+        except Exception:
+            return 0.0
+
     def get_balance(self) -> float:
         try:
             bal = self.exchange.fetch_balance({"type": "swap"})
@@ -587,6 +599,21 @@ class TradeExecutor:
 
             print(f"  [EX] {direction} {symbol} qty={qty} notional=${qty*entry:.2f} lev={leverage}x")
 
+            # ── Funding rate check ──────────────────────────────────
+            # Skip or reduce size if funding is too expensive
+            funding_rate = self.client.get_funding_rate(symbol)
+            funding_cost_24h = abs(funding_rate) * 3  # 3 payments per 24h
+            if funding_cost_24h > 0.003:  # >0.3% daily funding cost
+                # Reduce risk by 50% if funding is expensive
+                risk_usd *= 0.5
+                notional  = min(risk_usd / sl_dist, max_notional)
+                notional  = max(notional, 5.5)
+                qty       = max(round(notional / entry, vol_place), min_size)
+                print(f"  [EX] High funding ({funding_rate*100:.3f}%) — size halved")
+            elif funding_cost_24h > 0.005:  # >0.5% daily — skip entirely
+                tg(f"⚠️ {symbol} skipped — funding rate {funding_rate*100:.3f}% too high")
+                return False
+
             # Step 1: Set leverage
             hold_side = "long" if direction == "LONG" else "short"
             self.client.set_margin_mode(symbol)
@@ -934,8 +961,8 @@ class TradeExecutor:
             f"<b>Notional</b>  ~${notional:.2f}\n"
             f"<b>Risk</b>      ${t.risk_usd:.2f}\n\n"
             f"🛑 <b>SL</b>  {_fp(t.sl)}  ({sl_pct:.2f}%)\n"
-            f"✅ <b>TP1</b> {_fp(t.tp1)}  → break-even trigger\n"
-            f"💰 <b>TP2</b> {_fp(t.tp2)}  R/R {rr:.1f}x\n"
+            f"✅ <b>TP1</b> {_fp(t.tp1)}  → break-even\n"
+            f"💰 <b>TP2</b> {_fp(t.tp2)}  (+{tp2_pct:.1f}%)  R/R {rr:.1f}x\n"
             f"🚀 <b>TP3</b> {_fp(t.tp3)}  → trailing stop\n\n"
             f"<b>Wallet:</b> ${balance:.2f}  |  <i>{_now()}</i>"
         )
