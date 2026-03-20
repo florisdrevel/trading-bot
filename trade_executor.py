@@ -909,6 +909,29 @@ class TradeExecutor:
         equity_now = self.client.get_total_equity()
         total_pnl  = equity_now - trade.entry_equity
         self.tracker.record(total_pnl)
+
+        # Determine outcome for ML recording
+        hold_hours = (time.time() - trade.open_time) / 3600
+        risk_usd   = trade.risk_usd if trade.risk_usd > 0 else 1
+        r_multiple = total_pnl / risk_usd if risk_usd else 0
+        if r_multiple > 2.0:     outcome = "WIN_TP3"
+        elif r_multiple > 0.5:   outcome = "WIN_TP2"
+        elif r_multiple > 0:     outcome = "WIN_TP1"
+        elif hold_hours >= 47:   outcome = "TIMEOUT"
+        else:                    outcome = "LOSS"
+
+        # Record to ML data store
+        try:
+            from ml_data_store import update_outcome_by_symbol
+            update_outcome_by_symbol(
+                trade.symbol, trade.direction,
+                outcome, r_multiple, hold_hours,
+                exit_price=equity_now  # proxy
+            )
+            print(f"  [ML] Outcome recorded: {trade.symbol} {outcome} {r_multiple:.2f}R")
+        except Exception as _ml_e:
+            print(f"  [ML] Outcome record error: {_ml_e}")
+
         tg(self._fmt_close(trade, equity_now, total_pnl))
         with self._lock:
             self.active_trades.pop(trade.symbol, None)
