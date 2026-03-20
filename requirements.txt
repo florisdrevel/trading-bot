@@ -1,8 +1,8 @@
 ccxt
-pandas
-pandas-ta
+pandas==2.2.3
+pandas_ta==0.3.14b
 requests
 python-dotenv
+numpy
 xgboost
 scikit-learn
-numpy
