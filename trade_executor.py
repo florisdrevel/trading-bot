@@ -696,17 +696,31 @@ class TradeExecutor:
                 actual_price = self._get_fill_price(symbol, order_id) or entry
                 print(f"  [EX] Market order filled at {actual_price}")
 
-            # Read actual leverage from position
+            # Read actual leverage from Bitget account settings (more reliable than position)
             try:
+                lev_data = self.client._request(
+                    "GET", "/api/v2/mix/account/account",
+                    params={"symbol": _bg_symbol(symbol),
+                            "productType": PRODUCT_TYPE,
+                            "marginCoin": MARGIN_COIN})
+                bitget_lev = int(lev_data.get("crossedMaxAvailableMargin") and
+                                  lev_data.get("leverage") or
+                                  lev_data.get("fixedLongLeverage") or
+                                  lev_data.get("fixedShortLeverage") or leverage)
+                # Simpler: just read from position after small delay
+                time.sleep(0.5)
                 pos_info = self.client.get_position(symbol)
                 if pos_info:
-                    pos_lev = int(pos_info.get("leverage") or
-                                  pos_info.get("info", {}).get("leverage") or leverage)
-                    if pos_lev != leverage:
-                        print(f"  [EX] Leverage corrected {leverage}x → {pos_lev}x")
-                    leverage = pos_lev
-            except Exception:
-                pass
+                    raw_lev = (pos_info.get("leverage") or
+                               pos_info.get("info", {}).get("leverage") or
+                               str(leverage))
+                    pos_lev = int(float(str(raw_lev)))
+                    if pos_lev > 0 and pos_lev != leverage:
+                        print(f"  [EX] Leverage: requested {leverage}x, "
+                              f"Bitget opened at {pos_lev}x")
+                        leverage = pos_lev
+            except Exception as _lev_e:
+                print(f"  [EX] Leverage readback error: {_lev_e}")
 
             # Step 3: SL — retry 3x, close if all fail
             sl_order_id = ""
