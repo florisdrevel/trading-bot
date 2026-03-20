@@ -30,8 +30,6 @@ from dotenv import load_dotenv, find_dotenv
 load_dotenv(find_dotenv(), override=True)
 
 # ── Trade Executor (Bitget) ───────────────────────────────────
-# Import the executor — if Bitget keys are set it executes trades,
-# if not it runs in signal-only mode (no change to existing behaviour)
 try:
     from trade_executor import executor as _trade_executor, MAX_OPEN_POSITIONS
     _EXECUTOR_AVAILABLE = True
@@ -40,6 +38,42 @@ except ImportError:
     _trade_executor     = None
     _EXECUTOR_AVAILABLE = False
     MAX_OPEN_POSITIONS  = 5  # fallback
+
+# ── ML Engine ─────────────────────────────────────────────────
+try:
+    from ml_engine     import predict as ml_predict, get_model as ml_get_model
+    from ml_data_store import record_signal as ml_record_signal
+    _ML_AVAILABLE = True
+    _ml_model     = ml_get_model()
+    print(f"  [ML] ML engine loaded ✅  model ready: {_ml_model.ready}")
+except ImportError:
+    _ML_AVAILABLE      = False
+    _ml_model          = None
+    ml_predict         = lambda sig: -1.0
+    ml_record_signal   = lambda sig, **kw: None
+    print("  [ML] ML engine not available — score-based ranking only")
+
+# ── ML Config: auto-load optimised parameters if available ────
+_ML_CONFIG_PATH = os.getenv("ML_CONFIG_PATH", "/app/ml_config.json")
+def _load_ml_config():
+    """Load ML-optimised parameters if available."""
+    if not os.path.exists(_ML_CONFIG_PATH):
+        return
+    try:
+        import json as _json
+        with open(_ML_CONFIG_PATH) as f:
+            cfg = _json.load(f)
+        global MIN_SCORE, MIN_RR, SL_MULT, TP2_MULT
+        MIN_SCORE = float(cfg.get("MIN_SCORE",  MIN_SCORE))
+        MIN_RR    = float(cfg.get("MIN_RR",     MIN_RR))
+        SL_MULT   = float(cfg.get("SL_MULT",    SL_MULT))
+        TP2_MULT  = float(cfg.get("TP2_MULT",   TP2_MULT))
+        print(f"  [ML] Config loaded: MIN_SCORE={MIN_SCORE} "
+              f"SL={SL_MULT} TP2={TP2_MULT} RR={MIN_RR}")
+    except Exception as e:
+        print(f"  [ML] Config load error: {e}")
+
+_load_ml_config()
 
 # ──────────────────────────────────────────────
 #  ⚙️  CONFIGURATION
@@ -1341,12 +1375,19 @@ def format_signal_msg(s, rank: int, total: int) -> str:
     # Show top 3 reasons (skip Regime line)
     top_reasons = [r for r in (s.reasons or []) if not r.startswith("Regime")][:3]
     reasons_str = "  ·  ".join(top_reasons) if top_reasons else ""
+    ml_str = ""
+    _prob  = getattr(s, "_ml_prob", -1.0)
+    if _prob >= 0:
+        bar = "█" * int(_prob * 10) + "░" * (10 - int(_prob * 10))
+        ml_str = f"\n🧠 ML: <b>{_prob:.0%}</b> win-prob  {bar}"
+
     return (
         f"{arrow} <b>{s.direction} {s.symbol}</b> {conf}{rank_str}\n"
         f"Score <b>{s.score:.1f}</b> · R/R <b>{s.rr:.1f}×</b> · {regime_icon} {regime}\n"
         f"Entry <b>{fmt_price(s.entry)}</b>\n"
         f"🛑 SL {fmt_price(s.sl)} (-{sl_pct:.1f}%)\n"
-        f"🎯 TP1 {fmt_price(s.tp1)} · TP2 {fmt_price(s.tp2)} (+{tp2_pct:.1f}%)\n"
+        f"🎯 TP1 {fmt_price(s.tp1)} · TP2 {fmt_price(s.tp2)} (+{tp2_pct:.1f}%)"
+        f"{ml_str}\n"
         f"<i>{reasons_str}</i>"
     )
 
@@ -1535,6 +1576,19 @@ class Scanner:
         news_state, _ = guard.news_status()
         halt_str  = f"\n🚨 HALTED: {halt_r}" if halted else ""
         news_str  = f"\n⏰ News {news_state.upper()}" if news_state != "clear" else ""
+        # ML stats
+        ml_str = ""
+        if _ML_AVAILABLE and _ml_model and _ml_model.ready:
+            ml_str = f"\n🧠 ML: v{_ml_model.version} ready"
+        elif _ML_AVAILABLE:
+            try:
+                from ml_data_store import get_stats as _ml_stats
+                _s = _ml_stats()
+                _need = max(0, 60 - (_s.get("total",0) - _s.get("open",0)))
+                ml_str = f"\n🧠 ML: collecting data ({_need} more trades needed)"
+            except Exception:
+                ml_str = "\n🧠 ML: initialising"
+
         msg = (
             f"\U0001f493 <b>Scanner Heartbeat</b>  [{ts}]\n"
             f"Universe: {len(self.universe)} coins · Cycle #{self.cycle}\n"
@@ -1542,7 +1596,7 @@ class Scanner:
             f"Signals: {self.stats['signals']}  Alerts: {self.stats['alerts_sent']}\n"
             f"Open positions: <b>{open_count}</b> / {MAX_OPEN_POSITIONS} · Risk: <b>{open_risk:.1f}%</b> / {MAX_OPEN_RISK_PCT*100:.0f}%\n"
             f"Daily P&L: {guard.daily_pnl_pct:+.1f}% / -{DAILY_LOSS_LIMIT*100:.0f}% limit"
-            f"{halt_str}{news_str}"
+            f"{ml_str}{halt_str}{news_str}"
         )
         send_telegram(msg, silent=True)
         self.last_heartbeat = time.time()
@@ -1597,8 +1651,21 @@ class Scanner:
         self.stats["filtered"] += filtered
         self.stats["signals"]  += len(signals)
 
-        # Sort by score
-        signals.sort(key=lambda s: s.score, reverse=True)
+        # ML probability ranking — replaces pure score ranking
+        # If model ready: rank by P(win_tp2+), else rank by score
+        if _ML_AVAILABLE and _ml_model and _ml_model.ready:
+            probs = _ml_model.predict_batch(signals)
+            for sig, prob in zip(signals, probs):
+                sig._ml_prob = prob   # attach for later recording
+            # Sort by ML probability — this is the key improvement
+            signals.sort(key=lambda s: getattr(s, "_ml_prob", -1.0), reverse=True)
+            if signals:
+                top_prob = getattr(signals[0], "_ml_prob", -1)
+                print(f"  [ML] Ranked {len(signals)} signals by win-prob. "
+                      f"Top: {signals[0].symbol} p={top_prob:.2f}")
+        else:
+            # Fallback: score-based ranking
+            signals.sort(key=lambda s: s.score, reverse=True)
 
         # Deduplicate and send
         new_alerts = [s for s in signals if not self._is_dup(s.symbol, s.direction, s.score)]
@@ -1745,10 +1812,21 @@ class Scanner:
                 continue
             send_telegram(format_signal_msg(sig, i, len(new_alerts[:MAX_TRADES_PER_CYCLE])))
             self._mark(sig.symbol, sig.direction, sig.score)
+            # Record to ML data store for future training
+            if _ML_AVAILABLE:
+                try:
+                    _ml_prob = getattr(sig, "_ml_prob", -1.0)
+                    _ml_ver  = _ml_model.version if _ml_model else "none"
+                    _trade_id = ml_record_signal(sig, ml_prob=_ml_prob,
+                                                  ml_version=_ml_ver)
+                    sig._db_id = _trade_id  # pass to executor
+                except Exception as _ml_e:
+                    print(f"  [ML] Record error: {_ml_e}")
             # Auto-execute on Bitget if credentials configured
             if _EXECUTOR_AVAILABLE and _trade_executor is not None:
                 try:
                     print(f"  [EX] Calling on_signal for {sig.symbol}")
+                    sig._db_id = getattr(sig, "_db_id", None)
                     _executed = _trade_executor.on_signal(sig)
                     if _executed:
                         print(f"  [EX] Trade auto-executed: {sig.symbol}")
@@ -1835,4 +1913,3 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\nBot stopped.")
         send_telegram("🛑 <b>Scanner stopped by user.</b>")
- 
