@@ -316,8 +316,13 @@ class BitgetClient:
 
     def place_tp_order(self, symbol: str, size: float, trigger_price: float,
                        hold_side: str, client_oid: str = None) -> dict:
-        """TP using native Bitget TPSL."""
-        hs = "buy" if hold_side == "long" else "sell"
+        """
+        Partial TP using a reduce-only limit order.
+        TPSL orders on one-way mode close the FULL position regardless of size.
+        A reduce-only limit order closes exactly the specified size.
+        """
+        # Close side is opposite to hold side
+        close_side = "sell" if hold_side == "long" else "buy"
         try:
             sym_info    = self.get_symbol_info(symbol)
             price_place = int(sym_info.get("pricePlace", 4))
@@ -327,13 +332,22 @@ class BitgetClient:
         except Exception:
             price_str = _fmt_price(trigger_price)
             size_str  = _fmt_size(size)
-        body = {"symbol": _bg_symbol(symbol), "productType": PRODUCT_TYPE,
-                "marginCoin": MARGIN_COIN, "planType": "profit_plan",
-                "triggerPrice": price_str, "triggerType": "mark_price",
-                "executePrice": "0", "holdSide": hs, "size": size_str}
+        body = {
+            "symbol":      _bg_symbol(symbol),
+            "productType": PRODUCT_TYPE,
+            "marginMode":  MARGIN_MODE,
+            "marginCoin":  MARGIN_COIN,
+            "size":        size_str,
+            "price":       price_str,
+            "side":        close_side,
+            "orderType":   "limit",
+            "force":       "gtc",
+            "reduceOnly":  "YES",
+        }
         if client_oid:
             body["clientOid"] = client_oid
-        return self._request("POST", "/api/v2/mix/order/place-tpsl-order", body=body)
+        print(f"  [EX] Placing partial TP limit: {close_side} {size_str} @ {price_str}")
+        return self._request("POST", "/api/v2/mix/order/place-order", body=body)
 
     def cancel_tpsl_orders(self, symbol: str) -> bool:
         try:
