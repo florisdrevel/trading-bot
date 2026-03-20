@@ -1,0 +1,215 @@
+"""
+╔══════════════════════════════════════════════════════════════╗
+║   ML DATA STORE — Trade outcome persistence                  ║
+║   SQLite database: records every signal + outcome            ║
+║   Survives Railway restarts, feeds ML training               ║
+╚══════════════════════════════════════════════════════════════╝
+"""
+import sqlite3, json, os, time
+from dataclasses import dataclass
+from typing import Optional
+
+DB_PATH = os.getenv("ML_DB_PATH", "/app/ml_trades.db")
+
+# ── Schema ──────────────────────────────────────────────────
+CREATE_SQL = """
+CREATE TABLE IF NOT EXISTS trades (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_open       REAL    NOT NULL,
+    ts_close      REAL,
+    symbol        TEXT    NOT NULL,
+    direction     TEXT    NOT NULL,
+    score         REAL    NOT NULL,
+    confidence    TEXT,
+    session       TEXT,
+    regime        TEXT,
+    entry_price   REAL,
+    sl            REAL,
+    tp1           REAL,
+    tp2           REAL,
+    sl_pct        REAL,
+    tp2_pct       REAL,
+    rr            REAL,
+    atr           REAL,
+    -- indicator snapshot
+    rsi           REAL, macd_h  REAL, adx    REAL,
+    vol_ratio     REAL, bb_pct  REAL, willr  REAL,
+    squeeze       INTEGER, obv_rising INTEGER, above_cloud INTEGER,
+    -- coin momentum
+    coin_mom_1h   REAL,   -- last close / close 1h ago - 1
+    coin_mom_4h   REAL,   -- last close / close 4h ago - 1
+    -- market context
+    btc_mom_1h    REAL,
+    btc_mom_24h   REAL,
+    funding_rate  REAL,
+    hour_utc      INTEGER,
+    dow           INTEGER,   -- 0=Monday
+    -- outcome (filled when trade closes)
+    outcome       TEXT,      -- WIN_TP1 / WIN_TP2 / WIN_TP3 / LOSS / TIMEOUT
+    r_multiple    REAL,
+    hold_hours    REAL,
+    exit_price    REAL,
+    label         INTEGER,   -- 1 = WIN_TP2+, 0 = LOSS/TIMEOUT/WIN_TP1
+    -- model prediction at time of entry
+    ml_prob       REAL,
+    ml_version    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS model_versions (
+    version       TEXT PRIMARY KEY,
+    ts_trained    REAL,
+    n_samples     INTEGER,
+    val_auc       REAL,
+    val_accuracy  REAL,
+    feature_names TEXT,   -- JSON array
+    params        TEXT,   -- JSON dict
+    notes         TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_trades_ts   ON trades(ts_open);
+CREATE INDEX IF NOT EXISTS idx_trades_sym  ON trades(symbol);
+CREATE INDEX IF NOT EXISTS idx_trades_label ON trades(label);
+"""
+
+def get_conn() -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True) if os.path.dirname(DB_PATH) else None
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(CREATE_SQL)
+    conn.commit()
+    return conn
+
+_conn: Optional[sqlite3.Connection] = None
+_conn_lock = __import__("threading").Lock()
+
+def conn() -> sqlite3.Connection:
+    global _conn
+    with _conn_lock:
+        if _conn is None:
+            _conn = get_conn()
+        return _conn
+
+# ── Write ────────────────────────────────────────────────────
+def record_signal(sig, ml_prob: float = -1.0, ml_version: str = "") -> int:
+    """
+    Record a signal when it fires. Returns row id for later outcome update.
+    sig: SignalResult from crypto_scanner_bot
+    """
+    from datetime import datetime, timezone
+    now = time.time()
+    dt  = datetime.fromtimestamp(now, tz=timezone.utc)
+
+    # Compute momentum proxies from signal data
+    price     = getattr(sig, "entry", 0)
+    atr       = getattr(sig, "atr", 0)
+    sl_pct    = abs(price - getattr(sig, "sl", price)) / price * 100 if price else 0
+    tp2_pct   = abs(getattr(sig, "tp2", price) - price) / price * 100 if price else 0
+
+    row = {
+        "ts_open":     now,
+        "symbol":      sig.symbol,
+        "direction":   sig.direction,
+        "score":       sig.score,
+        "confidence":  getattr(sig, "confidence", ""),
+        "session":     getattr(sig, "session", ""),
+        "regime":      getattr(sig, "regime", ""),
+        "entry_price": price,
+        "sl":          getattr(sig, "sl", 0),
+        "tp1":         getattr(sig, "tp1", 0),
+        "tp2":         getattr(sig, "tp2", 0),
+        "sl_pct":      sl_pct,
+        "tp2_pct":     tp2_pct,
+        "rr":          getattr(sig, "rr", 0),
+        "atr":         atr,
+        "rsi":         getattr(sig, "rsi", 0),
+        "macd_h":      getattr(sig, "macd_h", 0),
+        "adx":         getattr(sig, "adx", 0),
+        "vol_ratio":   getattr(sig, "vol_ratio", 0),
+        "bb_pct":      getattr(sig, "bb_pct", 0),
+        "willr":       getattr(sig, "willr", 0),
+        "squeeze":     int(getattr(sig, "squeeze", False)),
+        "obv_rising":  int(getattr(sig, "obv_rising", False)),
+        "above_cloud": int(getattr(sig, "above_cloud", False)),
+        "coin_mom_1h": 0.0,  # filled by scanner when available
+        "coin_mom_4h": 0.0,
+        "btc_mom_1h":  0.0,
+        "btc_mom_24h": getattr(sig, "pct_24h", 0),
+        "funding_rate":0.0,
+        "hour_utc":    dt.hour,
+        "dow":         dt.weekday(),
+        "ml_prob":     ml_prob,
+        "ml_version":  ml_version,
+    }
+    cols = ", ".join(row.keys())
+    vals = ", ".join(["?"] * len(row))
+    cur = conn().execute(f"INSERT INTO trades ({cols}) VALUES ({vals})",
+                         list(row.values()))
+    conn().commit()
+    return cur.lastrowid
+
+def update_outcome(trade_id: int, outcome: str, r_multiple: float,
+                   hold_hours: float, exit_price: float):
+    """Called by trade_executor when position closes."""
+    label = 1 if outcome in ("WIN_TP2", "WIN_TP3") else 0
+    conn().execute("""
+        UPDATE trades SET
+            ts_close   = ?,
+            outcome    = ?,
+            r_multiple = ?,
+            hold_hours = ?,
+            exit_price = ?,
+            label      = ?
+        WHERE id = ?
+    """, (time.time(), outcome, r_multiple, hold_hours, exit_price, label, trade_id))
+    conn().commit()
+
+def update_outcome_by_symbol(symbol: str, direction: str,
+                              outcome: str, r_multiple: float,
+                              hold_hours: float, exit_price: float):
+    """Finds the most recent unclosed trade for this symbol and updates it."""
+    row = conn().execute("""
+        SELECT id FROM trades
+        WHERE symbol = ? AND direction = ? AND ts_close IS NULL
+        ORDER BY ts_open DESC LIMIT 1
+    """, (symbol, direction)).fetchone()
+    if row:
+        update_outcome(row["id"], outcome, r_multiple, hold_hours, exit_price)
+        return row["id"]
+    return None
+
+def get_training_data(min_samples: int = 50, lookback_days: int = 90):
+    """Returns all labeled trades from last N days as list of dicts."""
+    since = time.time() - lookback_days * 86400
+    rows = conn().execute("""
+        SELECT * FROM trades
+        WHERE label IS NOT NULL
+          AND ts_open > ?
+        ORDER BY ts_open ASC
+    """, (since,)).fetchall()
+    return [dict(r) for r in rows]
+
+def get_stats() -> dict:
+    """Quick stats for heartbeat / monitoring."""
+    cur = conn().execute("""
+        SELECT
+            COUNT(*)                           as total,
+            SUM(CASE WHEN label=1 THEN 1 END)  as wins,
+            SUM(CASE WHEN label=0 THEN 1 END)  as losses,
+            SUM(CASE WHEN label IS NULL THEN 1 END) as open,
+            AVG(CASE WHEN label IS NOT NULL THEN r_multiple END) as avg_r,
+            MAX(ts_open)                       as last_trade
+        FROM trades
+    """).fetchone()
+    return dict(cur) if cur else {}
+
+def record_model_version(version: str, n_samples: int, val_auc: float,
+                          val_accuracy: float, feature_names: list,
+                          params: dict, notes: str = ""):
+    conn().execute("""
+        INSERT OR REPLACE INTO model_versions
+        (version, ts_trained, n_samples, val_auc, val_accuracy,
+         feature_names, params, notes)
+        VALUES (?,?,?,?,?,?,?,?)
+    """, (version, time.time(), n_samples, val_auc, val_accuracy,
+          json.dumps(feature_names), json.dumps(params), notes))
+    conn().commit()
