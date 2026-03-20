@@ -1050,8 +1050,25 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     if rr < MIN_RR:
         return None
 
-    if score >= 8.0:   confidence = "🔥 ELITE"
-    elif score >= 6.5: confidence = "⚡ HIGH"
+    # APEX gate: score >= 8.5 requires a recent liquidity sweep
+    # This ensures we only take the highest-quality SMC entries
+    apex_qualified = True
+    if score >= 8.5:
+        # Check for sweep in last 5 candles
+        sweep_recent = None
+        for _sw_lookback in range(1, 6):
+            _sw_slice = df1h.iloc[:-_sw_lookback] if _sw_lookback > 0 else df1h
+            sweep_recent = detect_liquidity_sweep(_sw_slice, lookback=15)
+            if sweep_recent:
+                break
+        if not sweep_recent:
+            # Downgrade to ELITE instead of blocking entirely
+            score = min(score, 8.4)
+            apex_qualified = False
+
+    if score >= 8.5:   confidence = "💥 APEX" + (" 🎯" if apex_qualified else "")
+    elif score >= 7.0: confidence = "🔥 ELITE"
+    elif score >= 6.0: confidence = "⚡ HIGH"
     elif score >= 5.0: confidence = "✅ MEDIUM"
     else:              confidence = "🔹 LOW"
 
@@ -1318,15 +1335,19 @@ def format_signal_msg(s, rank: int, total: int) -> str:
     sess  = getattr(s, "session", "")
     regime = getattr(s, "regime", "")
     regime_icon = "📈" if regime == "TRENDING" else ("⚡" if regime == "VOLATILE" else "↔️")
-    sl_pct  = abs(s.entry - s.sl)  / s.entry * 100
-    tp2_pct = abs(s.entry - s.tp2) / s.entry * 100
-    rank_str = f"#{rank} of {total}" if total > 1 else ""
+    sl_pct   = abs(s.entry - s.sl)  / s.entry * 100
+    tp2_pct  = abs(s.entry - s.tp2) / s.entry * 100
+    rank_str = f" #{rank}/{total}" if total > 1 else ""
+    # Show top 3 reasons (skip Regime line)
+    top_reasons = [r for r in (s.reasons or []) if not r.startswith("Regime")][:3]
+    reasons_str = "  ·  ".join(top_reasons) if top_reasons else ""
     return (
-        f"{arrow} <b>{s.direction} {s.symbol}</b> {conf} {rank_str}\n"
+        f"{arrow} <b>{s.direction} {s.symbol}</b> {conf}{rank_str}\n"
         f"Score <b>{s.score:.1f}</b> · R/R <b>{s.rr:.1f}×</b> · {regime_icon} {regime}\n"
         f"Entry <b>{fmt_price(s.entry)}</b>\n"
         f"🛑 SL {fmt_price(s.sl)} (-{sl_pct:.1f}%)\n"
-        f"🎯 TP1 {fmt_price(s.tp1)} · TP2 {fmt_price(s.tp2)} (+{tp2_pct:.1f}%)"
+        f"🎯 TP1 {fmt_price(s.tp1)} · TP2 {fmt_price(s.tp2)} (+{tp2_pct:.1f}%)\n"
+        f"<i>{reasons_str}</i>"
     )
 
 
@@ -1484,11 +1505,22 @@ class Scanner:
             ]
 
     # ── dedup ────────────────────────────────────
-    def _is_dup(self, sym: str, direction: str) -> bool:
-        return (time.time() - self.alert_history.get(f"{sym}:{direction}", 0)) < ALERT_COOLDOWN
+    def _is_dup(self, sym: str, direction: str, score: float = 0.0) -> bool:
+        key       = f"{sym}:{direction}"
+        last_ts   = self.alert_history.get(key, 0)
+        last_score= self.alert_history.get(f"{key}:score", 0)
+        in_cooldown = (time.time() - last_ts) < ALERT_COOLDOWN
+        if not in_cooldown:
+            return False
+        # Allow through if new score is significantly higher than last alert
+        if score >= last_score + 1.5:
+            return False  # upgrade — always take a much better signal
+        return True
 
-    def _mark(self, sym: str, direction: str):
-        self.alert_history[f"{sym}:{direction}"] = time.time()
+    def _mark(self, sym: str, direction: str, score: float = 0.0):
+        key = f"{sym}:{direction}"
+        self.alert_history[key]              = time.time()
+        self.alert_history[f"{key}:score"] = score
 
     # ── heartbeat ────────────────────────────────
     def _heartbeat(self):
@@ -1569,7 +1601,7 @@ class Scanner:
         signals.sort(key=lambda s: s.score, reverse=True)
 
         # Deduplicate and send
-        new_alerts = [s for s in signals if not self._is_dup(s.symbol, s.direction)]
+        new_alerts = [s for s in signals if not self._is_dup(s.symbol, s.direction, s.score)]
         self.stats["alerts_sent"] += len(new_alerts)
         if signals and not new_alerts:
             print(f"  [DUP] All {len(signals)} signals filtered as duplicates")
@@ -1712,7 +1744,7 @@ class Scanner:
             if corr_blocked:
                 continue
             send_telegram(format_signal_msg(sig, i, len(new_alerts[:MAX_TRADES_PER_CYCLE])))
-            self._mark(sig.symbol, sig.direction)
+            self._mark(sig.symbol, sig.direction, sig.score)
             # Auto-execute on Bitget if credentials configured
             if _EXECUTOR_AVAILABLE and _trade_executor is not None:
                 try:
