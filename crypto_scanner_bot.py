@@ -951,7 +951,11 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     # ── Market Regime — adapt TP3 and risk to conditions ──────
     regime, adx, atr_mult, regime_reason = get_market_regime()
 
-    # Volatile: skip entirely — risk not worth it
+    # Skip RANGING — trend signals in sideways market get stopped out
+    if regime == "RANGING":
+        return None
+
+    # Skip VOLATILE — risk not worth it
     if regime == "VOLATILE" and atr_mult > 3.0:
         return None
 
@@ -1257,8 +1261,9 @@ def format_signal_msg(s, rank: int, total: int) -> str:
     regime_icon = "📈" if regime == "TRENDING" else ("⚡" if regime == "VOLATILE" else "↔️")
     sl_pct  = abs(s.entry - s.sl)  / s.entry * 100
     tp2_pct = abs(s.entry - s.tp2) / s.entry * 100
+    rank_str = f"#{rank} of {total}" if total > 1 else ""
     return (
-        f"{arrow} <b>{s.direction} {s.symbol}</b> {conf}\n"
+        f"{arrow} <b>{s.direction} {s.symbol}</b> {conf} {rank_str}\n"
         f"Score <b>{s.score:.1f}</b> · R/R <b>{s.rr:.1f}×</b> · {regime_icon} {regime}\n"
         f"Entry <b>{fmt_price(s.entry)}</b>\n"
         f"🛑 SL {fmt_price(s.sl)} (-{sl_pct:.1f}%)\n"
@@ -1613,8 +1618,20 @@ class Scanner:
             # Reset flag when risk clears
             self._risk_warned = False
 
-        # ── Send signals ────────────────────────────────────
+        # ── Send TOP 2 signals only (ranked by score) ──────
+        # Full universe scanned, all signals ranked, best 2 executed
+        MAX_TRADES_PER_CYCLE = 2
+        executed_this_cycle  = 0
+
+        if len(new_alerts) > MAX_TRADES_PER_CYCLE:
+            print(f"  [RANK] {len(new_alerts)} signals found — executing top {MAX_TRADES_PER_CYCLE} by score")
+            scores = ', '.join(f"{s.symbol}({s.score:.1f})" for s in new_alerts[:5])
+            print(f"  [RANK] Top signals: {scores}")
+
         for i, sig in enumerate(new_alerts, 1):
+            if executed_this_cycle >= MAX_TRADES_PER_CYCLE:
+                print(f"  [RANK] Max {MAX_TRADES_PER_CYCLE} trades per cycle reached — skipping remaining")
+                break
             pos = calc_position(sig)
             base = sig.symbol.split("/")[0]
 
@@ -1635,7 +1652,7 @@ class Scanner:
                     break
             if corr_blocked:
                 continue
-            send_telegram(format_signal_msg(sig, i, len(new_alerts)))
+            send_telegram(format_signal_msg(sig, i, len(new_alerts[:MAX_TRADES_PER_CYCLE])))
             self._mark(sig.symbol, sig.direction)
             # Auto-execute on Bitget if credentials configured
             if _EXECUTOR_AVAILABLE and _trade_executor is not None:
@@ -1644,6 +1661,7 @@ class Scanner:
                     _executed = _trade_executor.on_signal(sig)
                     if _executed:
                         print(f"  [EX] Trade auto-executed: {sig.symbol}")
+                        executed_this_cycle += 1
                     else:
                         print(f"  [EX] Trade skipped: {sig.symbol}")
                         send_telegram(f"⏭ {sig.symbol} skipped — check Railway logs")
@@ -1726,4 +1744,3 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\nBot stopped.")
         send_telegram("🛑 <b>Scanner stopped by user.</b>")
- 
