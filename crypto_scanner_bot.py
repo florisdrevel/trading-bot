@@ -931,7 +931,7 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     # ════════════════════════════════════════════
     # DECIDE DIRECTION + APPLY GATES
     # ════════════════════════════════════════════
-    TRUE_MAX_PTS = 15.0   # updated max with ADX bonus and reweighted indicators
+    TRUE_MAX_PTS = 11.9   # calibrated achievable max (ADX bonus applied post-normalisation)
     MIN_CONFIRMATIONS = 2  # need at least 2 confirmation indicators to agree
 
     if long_pts >= short_pts:
@@ -1021,6 +1021,11 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
         short_pts = short_pts * 0.7
 
     # Macro regime: skip VOLATILE spikes, allow RANGING with penalty already applied
+    # Block RANGING — trend signals in sideways market get stopped out
+    if regime == "RANGING":
+        return None
+
+    # Block extreme volatility spikes
     if regime == "VOLATILE" and atr_mult > 2.5:
         return None
 
