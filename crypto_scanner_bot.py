@@ -1,4 +1,3 @@
-
 """
 ╔══════════════════════════════════════════════════════════════════════╗
 ║ CRYPTO QUANT SCANNER v4.0 — TOP 400 COIN SWEEP ║
@@ -1526,4 +1525,204 @@ class Scanner:
         # Guard 1: Daily loss limit
         halted, halt_reason = guard.is_halted()
         if halted:
-            print(f" 🚨 HALTED: {halt_
+            print(f" 🚨 HALTED: {halt_reason} — suppressing all signals")
+            if time.time() - self.last_heartbeat > HEARTBEAT_EVERY:
+                self._heartbeat()
+            return
+
+        # Guard 2: News blackout / warning — send ONCE, then stay silent
+        news_state, news_msg = guard.news_status()
+
+        # Extract a unique key for the current event (label + hour)
+        # so the same event doesn't re-alert across cycles
+        now_utc = datetime.now(timezone.utc)
+        event_key = f"{now_utc.strftime('%Y-%m-%d-%H')}-{news_state}"
+
+        if news_state == "blackout":
+            # Only send the blackout message once per event window
+            if self.news_event_key != event_key:
+                send_telegram(news_msg)
+                self.news_event_key = event_key
+                self.last_news_blackout = time.time()
+                print(f" 🚫 NEWS BLACKOUT sent — suppressing signals silently until clear")
+            else:
+                print(f" 🚫 NEWS BLACKOUT active (silent)")
+            if time.time() - self.last_heartbeat > HEARTBEAT_EVERY:
+                self._heartbeat()
+            return
+        elif news_state == "warn":
+            # Only send the warning once per event window
+            if self.news_event_key != event_key:
+                send_telegram(news_msg)
+                self.news_event_key = event_key
+                self.last_news_warn = time.time()
+                print(f" ⏰ News warning sent once — will not repeat until new event")
+        elif news_state == "clear" and "blackout" in self.news_event_key:
+            # Event has passed — reset and notify once that trading resumes
+            send_telegram(
+                "✅ <b>News window cleared</b>\n"
+                "Signal scanning resumed."
+            )
+            self.news_event_key = ""
+            print(f" ✅ News window cleared — signals resuming")
+
+        # Guard 3: Open risk check
+        # Sync guard with ACTUAL Bitget positions (source of truth)
+        if _EXECUTOR_AVAILABLE and _trade_executor is not None:
+            import os as _os4
+            if _os4.getenv("BITGET_API_KEY"):
+                try:
+                    # Get symbols actually open on Bitget via ccxt
+                    # ccxt returns: symbol="XRP/USDT:USDT", contracts=8.0
+                    raw_positions = _trade_executor.client.get_positions()
+                    open_on_bitget = set()
+                    for p in raw_positions:
+                        # ccxt field is "contracts" not "total"
+                        qty = float(p.get("contracts") or p.get("contractSize") or 0)
+                        if qty > 0:
+                            # ccxt symbol: "XRP/USDT:USDT" -> normalize to "XRP/USDT"
+                            sym_raw = p.get("symbol", "")
+                            sym_norm = sym_raw.split(":")[0] # "XRP/USDT"
+                            open_on_bitget.add(sym_norm)
+
+
+                    # Clear guard entries not on Bitget
+                    for s in list(guard.open_trades.keys()):
+                        if s not in open_on_bitget:
+                            guard.remove_trade(s)
+                            print(f" [SYNC] Cleared: {s}")
+
+                    # If Bitget has no positions, clear everything
+                    if not open_on_bitget:
+                        guard.open_trades.clear()
+
+                except Exception as _sync_e:
+                    print(f" [SYNC] Error: {_sync_e}")
+
+        over_risk, risk_msg = guard.check_open_risk()
+        if over_risk:
+            print(f" ⚠️ Max open risk reached — suppressing new signals")
+            # Send warning ONCE only — tracked by flag
+            if not getattr(self, '_risk_warned', False):
+                send_telegram(risk_msg)
+                self._risk_warned = True
+            if time.time() - self.last_heartbeat > HEARTBEAT_EVERY:
+                self._heartbeat()
+            return
+        else:
+            # Reset flag when risk clears
+            self._risk_warned = False
+
+        # ── Send signals ────────────────────────────────────
+        for i, sig in enumerate(new_alerts, 1):
+            pos = calc_position(sig)
+            base = sig.symbol.split("/")[0]
+
+            # Guard 4: Per-signal — check adding this trade won't breach open risk
+            projected_risk = guard.open_risk_pct() + pos["risk_pct"]
+            if projected_risk > MAX_OPEN_RISK_PCT * 100 * 1.5:
+                print(f" ⚠️ {sig.symbol} skipped — would breach open risk cap")
+                continue
+
+            # Guard 5: Correlation filter — max 1 per correlated group
+            open_bases = {s.split("/")[0] for s in guard.open_trades.keys()}
+            corr_blocked = False
+            for grp in CORR_GROUPS:
+                if base in grp and grp & open_bases:
+                    already = grp & open_bases
+                    print(f" ⚠️ {sig.symbol} skipped — correlated with open {already}")
+                    corr_blocked = True
+                    break
+            if corr_blocked:
+                continue
+            send_telegram(format_signal_msg(sig, i, len(new_alerts)))
+            self._mark(sig.symbol, sig.direction)
+            # Auto-execute on Bitget if credentials configured
+            if _EXECUTOR_AVAILABLE and _trade_executor is not None:
+                try:
+                    print(f" [EX] Calling on_signal for {sig.symbol}")
+                    _executed = _trade_executor.on_signal(sig)
+                    if _executed:
+                        print(f" [EX] Trade auto-executed: {sig.symbol}")
+                    else:
+                        print(f" [EX] Trade skipped: {sig.symbol}")
+                        send_telegram(f"⏭ {sig.symbol} skipped — check Railway logs")
+                except Exception as _ex:
+                    print(f" [EX] Executor error: {_ex}")
+                    send_telegram(f"⚠️ Executor error on {sig.symbol}:\n{_ex}")
+            # Register as open trade (auto-expires after 48h via cleanup)
+            guard.add_trade(sig.symbol, RISK_PER_TRADE * 100, sig.direction) # 1% per trade
+            time.sleep(0.35)
+
+        # Auto-cleanup stale open trades (>48h)
+        stale = [sym for sym, t in guard.open_trades.items()
+                 if time.time() - t["ts"] > 172800]
+        for sym in stale:
+            guard.remove_trade(sym)
+
+        # Heartbeat
+        if time.time() - self.last_heartbeat > HEARTBEAT_EVERY:
+            self._heartbeat()
+
+    # ── main loop ────────────────────────────────
+    def run(self):
+        # Get wallet balance for startup message if executor is live
+        _wallet_str = ""
+        if _EXECUTOR_AVAILABLE and _trade_executor is not None:
+            import os as _os3
+            if _os3.getenv("BITGET_API_KEY"):
+                try:
+                    _eq = _trade_executor.client.get_total_equity()
+                    _wallet_str = f"\n\n💼 <b>Wallet: ${_eq:,.2f} USDT</b>"
+                except Exception:
+                    _wallet_str = "\n\n💼 Wallet: connecting..."
+
+        send_telegram(
+            f"🚀 <b>Volatility Harvester LIVE</b>"
+            f"{_wallet_str}\n\n"
+            f"📡 Universe: top {TOP_N_COINS} coins · ${MIN_VOLUME_USD/1e6:.0f}M+ volume\n"
+            f"⚡ Threads: {WORKERS} · Step: ~2s\n"
+            f"🎯 Signal gate: score ≥{MIN_SCORE}/10 · R/R ≥{MIN_RR}×\n"
+            f"🛡️ Risk: {RISK_PER_TRADE*100:.0f}%/trade · Daily stop: {DAILY_LOSS_LIMIT*100:.0f}%\n"
+            f"🕐 Alert cooldown: {ALERT_COOLDOWN//3600}h per coin\n\n"
+            f"{'🤖 Auto-execution: ENABLED (Bitget)' if _wallet_str else '📊 Signal-only mode'}"
+        )
+
+        # Force universe load on startup with retries
+        print("Loading universe on startup...")
+        for attempt in range(5):
+            try:
+                self._refresh_universe()
+            except Exception as _re:
+                print(f" Universe refresh error: {_re}")
+            if self.universe:
+                print(f" Universe loaded: {len(self.universe)} coins")
+                break
+            print(f" Retry {attempt+1}/5 in 10s...")
+            time.sleep(10)
+
+        if not self.universe:
+            send_telegram("⚠️ Universe load failed — retrying every cycle")
+
+        while True:
+            try:
+                self.run_cycle()
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                print(f"Cycle error: {e}")
+                time.sleep(5)
+            time.sleep(CYCLE_PAUSE)
+
+
+# ──────────────────────────────────────────────
+# ENTRY POINT
+# ──────────────────────────────────────────────
+if __name__ == "__main__":
+    print(__doc__)
+    bot = Scanner()
+    try:
+        bot.run()
+    except KeyboardInterrupt:
+        print("\nBot stopped.")
+        send_telegram("🛑 <b>Scanner stopped by user.</b>")
