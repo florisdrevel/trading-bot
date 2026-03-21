@@ -745,13 +745,34 @@ class TradeExecutor:
                 tg(f"🚨 <b>TRADE CLOSED — SL could not be placed</b>\n{symbol} closed to protect capital.")
                 return False
 
-            # Step 4: No exchange TP orders needed
-            # Bot monitors price and closes partials via market orders directly
-            # Only SL is on exchange (already placed above)
+            # Step 4: Native Bitget Trailing Stop
+            # Activates when price hits TP1, then trails from peak
+            # Bitget manages the exit — no partial close polling needed
             tp1_order_id = ""
             tp2_order_id = ""
-            print(f"  [EX] TP levels set: TP1={_fp(tp1)} TP2={_fp(tp2)} TP3={_fp(tp3)}")
-            print(f"  [EX] Monitor will close 25%@TP1, 35%@TP2, trail remainder")
+            try:
+                sym_info_t   = self.client.get_symbol_info(symbol)
+                price_place_t= int(sym_info_t.get("pricePlace", 4))
+                vol_place_t  = int(sym_info_t.get("volumePlace", 2))
+                atr_pct_t    = (getattr(sig, "atr", 0) / actual_price * 100) if actual_price > 0 else 2.0
+                callback_pct = round(max(1.0, min(3.0, atr_pct_t * 0.6)), 1)
+                trail_body = {
+                    "symbol":        _bg_symbol(symbol),
+                    "productType":   PRODUCT_TYPE,
+                    "marginCoin":    MARGIN_COIN,
+                    "planType":      "moving_plan",
+                    "triggerPrice":  f"{tp1:.{price_place_t}f}",
+                    "triggerType":   "mark_price",
+                    "callbackRatio": f"{callback_pct/100:.4f}",
+                    "holdSide":      hold_side,
+                    "size":          f"{qty:.{vol_place_t}f}",
+                }
+                self.client._request("POST", "/api/v2/mix/order/place-tpsl-order",
+                                     body=trail_body)
+                print(f"  [EX] ✅ Trailing stop: activates @ {_fp(tp1)}, "
+                      f"callback {callback_pct}%")
+            except Exception as _te:
+                print(f"  [EX] Trailing stop failed: {_te} — SL only protection")
 
             # Record trade
             trade = ActiveTrade(
@@ -1037,17 +1058,18 @@ class TradeExecutor:
         tp2_pct = abs(t.tp2 - t.entry_price) / t.entry_price * 100
         rr      = tp2_pct / sl_pct if sl_pct > 0 else 0
         emoji   = "📈" if t.direction == "LONG" else "📉"
+        atr_pct_t    = abs(t.tp1 - t.entry_price) / t.entry_price * 100 if t.entry_price > 0 else 2.0
+        callback_pct = round(max(1.0, min(3.0, atr_pct_t * 0.6)), 1)
         return (
             f"{emoji} <b>TRADE OPENED — {t.symbol}</b>\n"
             f"{t.confidence} · Score {t.score:.1f} · {t.session}\n\n"
-            f"<b>Entry</b>    {_fp(t.entry_price)}\n"
+            f"<b>Entry</b>     {_fp(t.entry_price)}\n"
             f"<b>Direction</b> {t.direction} · <b>{t.leverage}x</b>\n"
             f"<b>Notional</b>  ~${notional:.2f}\n"
             f"<b>Risk</b>      ${t.risk_usd:.2f}\n\n"
-            f"🛑 <b>SL</b>  {_fp(t.sl)}  ({sl_pct:.2f}%)\n"
-            f"✅ <b>TP1</b> {_fp(t.tp1)}  → break-even\n"
-            f"💰 <b>TP2</b> {_fp(t.tp2)}  (+{tp2_pct:.1f}%)  R/R {rr:.1f}x\n"
-            f"🚀 <b>TP3</b> {_fp(t.tp3)}  → trailing stop\n\n"
+            f"🛑 <b>SL</b>   {_fp(t.sl)}  ({sl_pct:.2f}%)\n"
+            f"🎯 <b>Trail</b> activates @ {_fp(t.tp1)} → trails {callback_pct}% from peak\n"
+            f"💰 <b>TP2</b>  {_fp(t.tp2)}  (+{tp2_pct:.1f}%)  R/R {rr:.1f}x\n\n"
             f"<b>Wallet:</b> ${balance:.2f}  |  <i>{_now()}</i>"
         )
 
