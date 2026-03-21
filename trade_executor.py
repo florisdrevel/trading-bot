@@ -774,8 +774,11 @@ class TradeExecutor:
                 self._handle_close(trade)
                 return
 
-            current_price = float(pos.get("markPrice") or
-                                  pos.get("info", {}).get("markPrice") or 0)
+            # Always get price from market endpoint — position markPrice unreliable
+            current_price = self.client.get_price(trade.symbol)
+            if current_price <= 0:
+                current_price = float(pos.get("markPrice") or
+                                      pos.get("info", {}).get("markPrice") or 0)
 
             # Notify when trailing stop activates (price crossed TP1)
             if not trade.tp1_hit and current_price > 0 and trade.tp1 > 0:
@@ -996,13 +999,13 @@ class TradeExecutor:
         return None
 
     def _calc_partial_pnl(self, trade: ActiveTrade, exit_price: float, qty: float) -> float:
-        # Futures P&L = price_diff * qty (qty already in base units, P&L in USDT)
-        # leverage is baked into qty via notional sizing so don't multiply again
-        notional = qty * trade.entry_price  # USDT value of the position
-        pct_move  = (exit_price - trade.entry_price) / trade.entry_price
+        """Estimate PnL for qty units of the position."""
+        if trade.entry_price <= 0:
+            return 0.0
+        price_diff = exit_price - trade.entry_price
         if trade.direction == "SHORT":
-            pct_move = -pct_move
-        return round(notional * pct_move, 4)
+            price_diff = -price_diff
+        return round(price_diff * qty, 4)
 
     def _fmt_open(self, t: ActiveTrade, balance: float, notional: float) -> str:
         sl_pct  = abs(t.entry_price - t.sl) / t.entry_price * 100
@@ -1097,4 +1100,3 @@ if __name__ == "__main__":
             print("  Connection OK ✅")
         except Exception as e:
             print(f"  Connection FAILED: {e}")
- 
