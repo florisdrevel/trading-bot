@@ -1,1933 +1,1102 @@
 """
-╔══════════════════════════════════════════════════════════════════════╗
-║         CRYPTO QUANT SCANNER  v4.0  —  TOP 400 COIN SWEEP           ║
-║  Concurrent  |  Pre-filtered  |  Cached HTF  |  Signal-only mode    ║
-╚══════════════════════════════════════════════════════════════════════╝
+╔══════════════════════════════════════════════════════════════════════════╗
+║     BITGET FUTURES EXECUTION ENGINE  v1.0                            ║
+║     Autonomous trade execution · Full position lifecycle mgmt        ║
+║     Entry · SL · TP1/TP2/TP3 · Break-even · Telegram updates        ║
+╚══════════════════════════════════════════════════════════════════════════╝
+
+Plugs directly into crypto_scanner_bot.py.
+Receives signals, executes trades on Bitget, manages the full
+position lifecycle, and sends Telegram updates at every state change.
 
 SETUP:
-    pip install ccxt pandas pandas_ta requests python-dotenv
+  Add to Railway environment variables:
+    BITGET_API_KEY      = your_api_key
+    BITGET_SECRET_KEY   = your_secret_key
+    BITGET_PASSPHRASE   = your_passphrase
+    TELEGRAM_TOKEN      = your_bot_token
+    TELEGRAM_CHAT_ID    = your_chat_id
 
-.env file (same folder as this script):
-    TELEGRAM_TOKEN=your_bot_token
-    TELEGRAM_CHAT_ID=your_chat_id
-
-Run:
-    python crypto_scanner_bot.py
+SAFETY:
+  - Never enables withdrawals
+  - Max 5 open positions at a time
+  - Always places SL immediately after entry fills
+  - Crash recovery: finds open positions on restart
+  - Daily loss circuit breaker
+  - Full retry logic on network errors
 """
 
-import os, time, threading
+import os, time, hmac, hashlib, base64, json, threading, requests
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Optional
-from concurrent.futures import ThreadPoolExecutor, as_completed
-
-import requests
-import pandas as pd
-import pandas_ta as ta
-import ccxt
 from dotenv import load_dotenv, find_dotenv
 
 load_dotenv(find_dotenv(), override=True)
 
-# ── Trade Executor (Bitget) ───────────────────────────────────
-try:
-    from trade_executor import executor as _trade_executor, MAX_OPEN_POSITIONS
-    _EXECUTOR_AVAILABLE = True
-    print("  [EX] Executor loaded ✅")
-except ImportError:
-    _trade_executor     = None
-    _EXECUTOR_AVAILABLE = False
-    MAX_OPEN_POSITIONS  = 5  # fallback
+# ══════════════════════════════════════════════════════════════════════
+#  CONFIG
+# ══════════════════════════════════════════════════════════════════════
+BITGET_API_KEY     = os.getenv("BITGET_API_KEY", "")
+BITGET_SECRET_KEY  = os.getenv("BITGET_SECRET_KEY", "")
+BITGET_PASSPHRASE  = os.getenv("BITGET_PASSPHRASE", "")
+TELEGRAM_TOKEN     = os.getenv("TELEGRAM_TOKEN", "")
+TELEGRAM_CHAT_ID   = os.getenv("TELEGRAM_CHAT_ID", "")
 
-# ── ML Engine ─────────────────────────────────────────────────
-try:
-    from ml_engine     import predict as ml_predict, get_model as ml_get_model
-    from ml_data_store import record_signal as ml_record_signal
-    _ML_AVAILABLE = True
-    _ml_model     = ml_get_model()
-    print(f"  [ML] ML engine loaded ✅  model ready: {_ml_model.ready}")
-except ImportError:
-    _ML_AVAILABLE      = False
-    _ml_model          = None
-    ml_predict         = lambda sig: -1.0
-    ml_record_signal   = lambda sig, **kw: None
-    print("  [ML] ML engine not available — score-based ranking only")
+BITGET_BASE        = "https://api.bitget.com"
+PRODUCT_TYPE       = "USDT-FUTURES"
+MARGIN_COIN        = "USDT"
+MARGIN_MODE        = "crossed"
 
-# ── ML Config: auto-load optimised parameters if available ────
-_ML_CONFIG_PATH = os.getenv("ML_CONFIG_PATH", "/app/ml_config.json")
-def _load_ml_config():
-    """Load ML-optimised parameters if available."""
-    if not os.path.exists(_ML_CONFIG_PATH):
+# Risk config
+RISK_PCT           = 0.01             # 1% account per trade
+MAX_OPEN_POSITIONS = 5                # 5 concurrent positions
+DAILY_LOSS_LIMIT   = 0.05             # 5% daily loss → halt
+MAX_LEVERAGE       = 20
+
+# TP/SL multipliers
+SL_MULT            = 1.5
+TP1_MULT           = 1.0
+TP2_MULT           = 3.5
+TP3_MULT           = 5.0
+TP1_CLOSE_PCT      = 0.25
+TP2_CLOSE_PCT      = 0.35
+TP3_CLOSE_PCT      = 0.40
+
+MONITOR_INTERVAL   = 10
+ORDER_TIMEOUT      = 30
+MAX_RETRIES        = 3
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  TELEGRAM
+# ══════════════════════════════════════════════════════════════════════
+def tg(msg: str, silent: bool = False):
+    """Send Telegram message — never crashes the bot."""
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        print(f"[TG] {msg}")
         return
     try:
-        import json as _json
-        with open(_ML_CONFIG_PATH) as f:
-            cfg = _json.load(f)
-        global MIN_SCORE, MIN_RR, SL_MULT, TP2_MULT
-        MIN_SCORE = float(cfg.get("MIN_SCORE",  MIN_SCORE))
-        MIN_RR    = float(cfg.get("MIN_RR",     MIN_RR))
-        SL_MULT   = float(cfg.get("SL_MULT",    SL_MULT))
-        TP2_MULT  = float(cfg.get("TP2_MULT",   TP2_MULT))
-        print(f"  [ML] Config loaded: MIN_SCORE={MIN_SCORE} "
-              f"SL={SL_MULT} TP2={TP2_MULT} RR={MIN_RR}")
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": msg,
+                  "parse_mode": "HTML", "disable_notification": silent},
+            timeout=10
+        )
     except Exception as e:
-        print(f"  [ML] Config load error: {e}")
-
-_load_ml_config()
-
-# ──────────────────────────────────────────────
-#  ⚙️  CONFIGURATION
-# ──────────────────────────────────────────────
-TOP_N_COINS      = 150      # Expanded universe — more candidates = better picks
-WORKERS          = 12        # Threads — scales with universe size
-SYMBOL_REFRESH   = 1800      # Re-rank coins every 30 min (seconds)
-HEARTBEAT_EVERY  = 3600      # Telegram status ping interval (seconds)
-
-# ── Pre-filter thresholds (cheap checks before heavy indicator work) ──
-MIN_VOLUME_USD   = 5_000_000  # 24h quote volume minimum — kills illiquid noise
-MIN_PRICE_CHANGE = 0.1        # Lowered — catch setups in low-vol market
-MAX_PRICE_CHANGE = 25.0       # Ignore pumped/rugged coins already >25%
-MIN_TRADES       = 1_000      # Min 24h trade count — real liquidity check
-
-# ── Signal quality gates ──
-MIN_SCORE        = 5.5        # Quality floor — high conviction signals only
-
-# Correlation groups — max 1 open position per group at a time
-CORR_GROUPS = [
-    {"BTC", "ETH", "BNB", "SOL", "AVAX", "ARB", "OP", "MATIC"},   # large cap L1/L2
-    {"DOGE", "SHIB", "PEPE", "BONK", "FLOKI", "WIF", "TRUMP"},     # meme coins
-    {"LINK", "UNI", "AAVE", "CRV", "MKR", "ENA"},                  # DeFi
-    {"FET", "RENDER", "TAO", "WLD", "NEAR"},                        # AI tokens
-]
-MIN_RR           = 1.8        # Risk/reward minimum
-
-# ── HTF cache — 4h/1d data doesn't change fast, no need to re-fetch every cycle ──
-HTF_CACHE_TTL    = {
-    "4h": 240,   # re-fetch 4h data every 4 minutes
-    "1d": 1800,  # re-fetch 1d data every 30 minutes
-}
-
-# OHLCV cache — shared across threads
-_ohlcv_cache: dict = {}
-
-# ══════════════════════════════════════════════════════
-#  FUTURES STRATEGY PARAMETERS  — VOLATILITY HARVESTER
-# ══════════════════════════════════════════════════════
-ACCOUNT_SIZE     = 10_000   # ← YOUR ACCOUNT IN USD — edit this
-RISK_PER_TRADE   = 0.01     # 1% account risked per base signal
-MAX_LEVERAGE     = 20       # Hard cap regardless of signal
-
-# ATR multipliers for all levels
-SL_MULT          = 1.5      # SL  = entry ± 1.8×ATR
-TP1_MULT         = 1.0      # TP1 = entry ± 1.2×ATR  (35% close)
-TP2_MULT         = 3.5      # TP2 = entry ± 3.0×ATR  (45% close)
-TP3_MULT         = 5.0        # Realistic runner — achievable in current market      # TP3 = entry ± 5.5×ATR  (20% runner)
-
-# Partial close percentages
-TP1_CLOSE_PCT    = 0.35     # Close 35% at TP1
-TP2_CLOSE_PCT    = 0.45     # Close 45% at TP2
-TP3_CLOSE_PCT    = 0.20     # Close 20% runner at TP3
-
-# Signal tiers: (min_score, risk_mult, lev_low, lev_normal, lev_high, label)
-# Leverage is adaptive to volatility regime (ATR% of price)
-SIGNAL_TIERS = [
-    (8.5, 2.0, 20, 15, 10, "💥 APEX"),
-    (7.0, 1.5, 15, 12,  8, "🔥 ELITE"),
-    (5.5, 1.2, 12,  8,  5, "⚡ HIGH"),
-    (2.5, 1.0,  8,  5,  3, "🔹 BASE"),
-]
-
-# ── Alert dedup: same coin+direction silent for this many seconds ──
-ALERT_COOLDOWN   = 7200      # 2 hours — allows re-entry in strong trends
-
-# ══════════════════════════════════════════════════════
-#  RISK GUARD PARAMETERS  — all four hard rules
-# ══════════════════════════════════════════════════════
-DAILY_LOSS_LIMIT   = 0.05    # 5% account loss → halt all signals for 24h
-DAILY_R_TARGET     = 5.0     # Stop new signals once 5R profit banked today
-                               # 5R = 5% of account = locks in the day's gains
-
-# Trading session windows (UTC hours) — signals scored higher in active sessions
-SESSION_WINDOWS = {
-    "NY":     (13, 20),   # New York Open — highest volume, best signals
-    "LONDON": (7,  12),   # London Open — second most active
-    "ASIA":   (0,   4),   # Asia Open — good for BTC/altcoin moves
-}
-SESSION_SCORE_MULT = {
-    "NY":     1.5,   # 50% score bonus — take these signals seriously
-    "LONDON": 1.2,   # 20% score bonus
-    "ASIA":   1.0,   # baseline
-    "DEAD":   0.8,   # 20% penalty — dead hours, still allows good signals
-}
-MAX_OPEN_RISK_PCT  = 0.05    # 5% max simultaneous open risk (5 trades × 1%)
-NEWS_BLACKOUT_MIN  = 30      # suppress signals 30 min before major events
-NEWS_WARN_MIN      = 60      # warn you 60 min before events
-
-# Scheduled macro events (UTC hour, minute, description)
-# Add/remove as needed — these fire every week or on known dates
-# Format: (weekday 0=Mon, hour, minute, "label")  — use -1 for any weekday
-MACRO_EVENTS = [
-    # US CPI — typically 2nd or 3rd Tuesday/Wednesday of month 08:30 ET = 13:30 UTC
-    # FOMC — 8x per year, Wednesday 14:00 ET = 19:00 UTC
-    # These are approximate weekly placeholders — bot will warn near these windows
-    (-1, 13, 30, "🇺🇸 US CPI / PPI (est)"),
-    (-1, 19,  0, "🏦 FOMC / Fed Speaker"),
-    (-1, 14, 30, "📊 US Jobs / GDP Data"),
-    (-1,  8, 30, "🇬🇧 UK CPI / BoE"),
-    (-1,  9,  0, "🇪🇺 ECB / EU CPI"),
-]
-
-# ── Scan loop: process all qualifying coins then immediately restart ──
-# CYCLE_PAUSE removed — scanner runs continuously with zero pause
-
-STABLECOIN_BLACKLIST = {
-    "USDT","USDC","BUSD","TUSD","DAI","FRAX","USDP","GUSD","LUSD","MIM",
-    "HUSD","SUSD","USTC","USDD","FDUSD","PYUSD","CRVUSD","EURC","EURS"
-}
-# ──────────────────────────────────────────────
-#  TELEGRAM
-# ──────────────────────────────────────────────
-def send_telegram(msg: str, silent: bool = False) -> bool:
-    token   = os.getenv("TELEGRAM_TOKEN")
-    chat_id = os.getenv("TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
-        print(f"[TELEGRAM NOT CONFIGURED]\n{msg}\n")
-        return False
-    url     = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
-        "chat_id":              chat_id,
-        "text":                 msg,
-        "parse_mode":           "HTML",
-        "disable_notification": silent,
-    }
-    try:
-        r = requests.post(url, json=payload, timeout=15)
-        if not r.ok:
-            print(f"Telegram error: {r.status_code} {r.text[:200]}")
-        return r.ok
-    except Exception as e:
-        print(f"Telegram send failed: {e}")
-        return False
+        print(f"TG error: {e}")
 
 
+# ══════════════════════════════════════════════════════════════════════
+#  HELPERS
+# ══════════════════════════════════════════════════════════════════════
+def _bg_symbol(symbol: str) -> str:
+    return symbol.replace("/", "").replace(":USDT", "").upper()
+
+def _fmt_price(p: float) -> str:
+    if p >= 1000: return f"{p:.2f}"
+    if p >= 1:    return f"{p:.4f}"
+    if p >= 0.01: return f"{p:.6f}"
+    return f"{p:.8f}"
+
+def _fmt_size(s: float) -> str:
+    return f"{s:.6f}".rstrip("0").rstrip(".")
+
+def _fp(p: float) -> str:
+    if p >= 1000: return f"${p:,.2f}"
+    if p >= 1:    return f"${p:.4f}"
+    if p >= 0.01: return f"${p:.5f}"
+    return f"${p:.8f}"
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%H:%M UTC")
+
+def _client_oid(prefix: str) -> str:
+    return f"{prefix}_{int(time.time()*1000) % 10**12}"
 
 
-def get_session() -> tuple[str, float]:
-    """Return (session_name, score_multiplier) for current UTC hour."""
-    hour = datetime.now(timezone.utc).hour
-    for name, (start, end) in SESSION_WINDOWS.items():
-        if start <= hour < end:
-            return name, SESSION_SCORE_MULT[name]
-    return "DEAD", SESSION_SCORE_MULT["DEAD"]
-
-
-# ══════════════════════════════════════════════════════
-#  RISK GUARD — all 4 hard rules automated
-# ══════════════════════════════════════════════════════
-class RiskGuard:
-    """
-    Enforces all four hard risk rules automatically:
-    1. Daily loss limit (5%) → 24h halt
-    2. Max open risk (3%) → skip new signals
-    3. News blackout (30min before events) → suppress signals
-    4. Daily R-target (5R) → protect gains, stop signaling
-    """
+# ══════════════════════════════════════════════════════════════════════
+#  BITGET CLIENT
+# ══════════════════════════════════════════════════════════════════════
+class BitgetClient:
     def __init__(self):
-        self.open_trades:    dict  = {}     # sym → {risk_pct, direction, ts}
-        self.daily_pnl_pct:  float = 0.0
-        self.daily_r_banked: float = 0.0
-        self.halted_until:   float = 0.0
-        self.last_day:       str   = ""
-        self._lock = threading.Lock()
+        self.key        = BITGET_API_KEY
+        self.secret     = BITGET_SECRET_KEY
+        self.passphrase = BITGET_PASSPHRASE
+        self.session    = requests.Session()
 
-    def _reset_day_if_needed(self):
+    def _sign(self, ts: str, method: str, path: str, body: str = "") -> str:
+        msg = ts + method.upper() + path + body
+        sig = hmac.new(self.secret.encode(), msg.encode(), hashlib.sha256).digest()
+        return base64.b64encode(sig).decode()
+
+    def _headers(self, method: str, path: str, body: str = "") -> dict:
+        ts = str(int(time.time() * 1000))
+        return {
+            "ACCESS-KEY":        self.key,
+            "ACCESS-SIGN":       self._sign(ts, method, path, body),
+            "ACCESS-PASSPHRASE": self.passphrase,
+            "ACCESS-TIMESTAMP":  ts,
+            "Content-Type":      "application/json",
+            "locale":            "en-US",
+        }
+
+    def _request(self, method: str, endpoint: str,
+                 params: dict = None, body: dict = None) -> dict:
+        path = endpoint
+        if params:
+            qs   = "&".join(f"{k}={v}" for k, v in params.items())
+            path = f"{endpoint}?{qs}"
+        body_str = json.dumps(body) if body else ""
+        headers  = self._headers(method, path, body_str)
+        url      = BITGET_BASE + path
+        for attempt in range(MAX_RETRIES):
+            try:
+                if method == "GET":
+                    r = self.session.get(url, headers=headers, timeout=15)
+                else:
+                    r = self.session.post(url, headers=headers, data=body_str, timeout=15)
+                data = r.json()
+                if data.get("code") == "00000":
+                    return data.get("data", {})
+                code = data.get("code", "")
+                if code in ("429", "50001", "50002") and attempt < MAX_RETRIES - 1:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise Exception(f"Bitget error {code}: {data.get('msg')}")
+            except requests.RequestException as e:
+                if attempt < MAX_RETRIES - 1:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise Exception(f"Network error: {e}")
+        raise Exception("Max retries exceeded")
+
+    def get_funding_rate(self, symbol: str) -> float:
+        """Get current funding rate for symbol. Returns 8h rate as decimal."""
+        try:
+            sym = _bg_symbol(symbol)
+            data = self._request("GET", "/api/v2/mix/market/current-fund-rate",
+                                  params={"symbol": sym, "productType": PRODUCT_TYPE})
+            if isinstance(data, list) and data:
+                return float(data[0].get("fundingRate", 0) or 0)
+            return float(data.get("fundingRate", 0) or 0)
+        except Exception:
+            return 0.0
+
+    def get_balance(self) -> float:
+        try:
+            bal = self.exchange.fetch_balance({"type": "swap"})
+            return float(bal.get("USDT", {}).get("free", 0) or 0)
+        except Exception:
+            try:
+                data = self._request("GET", "/api/v2/mix/account/accounts",
+                                     params={"productType": PRODUCT_TYPE})
+                if isinstance(data, list):
+                    for acct in data:
+                        if acct.get("marginCoin", "").upper() == "USDT":
+                            return float(acct.get("available", 0) or 0)
+            except Exception:
+                pass
+        return 0.0
+
+    def get_total_equity(self) -> float:
+        # Use /api/v2/mix/account/accounts (plural) — returns all margin coins
+        data = self._request("GET", "/api/v2/mix/account/accounts",
+                             params={"productType": PRODUCT_TYPE})
+        if isinstance(data, list):
+            for acct in data:
+                if acct.get("marginCoin", "").upper() == "USDT":
+                    return float(acct.get("usdtEquity", 0) or acct.get("equity", 0))
+        return float(data.get("usdtEquity", 0) if isinstance(data, dict) else 0)
+
+    def get_positions(self, symbol: str = None) -> list:
+        params = {"productType": PRODUCT_TYPE, "marginCoin": MARGIN_COIN}
+        if symbol:
+            params["symbol"] = _bg_symbol(symbol)
+        data = self._request("GET", "/api/v2/mix/position/all-position", params=params)
+        if not data:
+            return []
+        return [p for p in (data if isinstance(data, list) else [])
+                if float(p.get("total", 0)) > 0]
+
+    def get_position(self, symbol: str) -> Optional[dict]:
+        positions = self.get_positions(symbol)
+        return positions[0] if positions else None
+
+    def get_symbol_info(self, symbol: str) -> dict:
+        data = self._request("GET", "/api/v2/mix/market/contracts",
+                             params={"productType": PRODUCT_TYPE, "symbol": _bg_symbol(symbol)})
+        contracts = data if isinstance(data, list) else [data]
+        for c in contracts:
+            if c.get("symbol", "").upper() == _bg_symbol(symbol).upper():
+                return c
+        return {}
+
+    def get_price(self, symbol: str) -> float:
+        data = self._request("GET", "/api/v2/mix/market/symbol-price",
+                             params={"productType": PRODUCT_TYPE, "symbol": _bg_symbol(symbol)})
+        prices = data if isinstance(data, list) else [data]
+        for p in prices:
+            if p.get("symbol", "").upper() == _bg_symbol(symbol).upper():
+                return float(p.get("markPrice", 0))
+        return 0.0
+
+    def set_leverage(self, symbol: str, leverage: int, hold_side: str = "long") -> bool:
+        try:
+            self._request("POST", "/api/v2/mix/account/set-leverage",
+                          body={"symbol": _bg_symbol(symbol), "productType": PRODUCT_TYPE,
+                                "marginCoin": MARGIN_COIN, "leverage": str(leverage),
+                                "holdSide": hold_side})
+            return True
+        except Exception as e:
+            print(f"  set_leverage error: {e}")
+            return False
+
+    def set_margin_mode(self, symbol: str) -> bool:
+        try:
+            self._request("POST", "/api/v2/mix/account/set-margin-mode",
+                          body={"symbol": _bg_symbol(symbol), "productType": PRODUCT_TYPE,
+                                "marginCoin": MARGIN_COIN, "marginMode": MARGIN_MODE})
+            return True
+        except Exception as e:
+            print(f"  set_margin_mode error: {e}")
+            return False
+
+    def place_limit_order(self, symbol: str, side: str, size: float,
+                          price: float, reduce_only: bool = False,
+                          client_oid: str = None) -> dict:
+        sym_info    = self.get_symbol_info(symbol)
+        price_place = int(sym_info.get("pricePlace", 4))
+        body = {"symbol": _bg_symbol(symbol), "productType": PRODUCT_TYPE,
+                "marginMode": MARGIN_MODE, "marginCoin": MARGIN_COIN,
+                "size": _fmt_size(size),
+                "price": f"{price:.{price_place}f}",
+                "side": side,
+                "orderType": "limit",
+                "force": "gtc"}
+        if reduce_only:
+            body["reduceOnly"] = "YES"
+        if client_oid:
+            body["clientOid"] = client_oid
+        return self._request("POST", "/api/v2/mix/order/place-order", body=body)
+
+    def place_market_order(self, symbol: str, side: str, size: float,
+                           reduce_only: bool = False, client_oid: str = None) -> dict:
+        body = {"symbol": _bg_symbol(symbol), "productType": PRODUCT_TYPE,
+                "marginMode": MARGIN_MODE, "marginCoin": MARGIN_COIN,
+                "size": _fmt_size(size), "side": side,
+                "orderType": "market"}
+        if reduce_only:
+            body["reduceOnly"] = "YES"
+        if client_oid:
+            body["clientOid"] = client_oid
+        return self._request("POST", "/api/v2/mix/order/place-order", body=body)
+
+    def place_sl_order(self, symbol: str, size: float, trigger_price: float,
+                       hold_side: str, client_oid: str = None) -> dict:
+        """SL using native Bitget TPSL — holdSide must be 'buy' or 'sell' for one-way mode."""
+        hs = "buy" if hold_side == "long" else "sell"
+        # Get price precision
+        try:
+            sym_info    = self.get_symbol_info(symbol)
+            price_place = int(sym_info.get("pricePlace", 4))
+            vol_place   = int(sym_info.get("volumePlace", 0))
+            price_str   = f"{trigger_price:.{price_place}f}"
+            size_str    = f"{size:.{vol_place}f}"
+        except Exception:
+            price_str = _fmt_price(trigger_price)
+            size_str  = _fmt_size(size)
+        body = {"symbol": _bg_symbol(symbol), "productType": PRODUCT_TYPE,
+                "marginCoin": MARGIN_COIN, "planType": "loss_plan",
+                "triggerPrice": price_str, "triggerType": "mark_price",
+                "executePrice": "0", "holdSide": hs, "size": size_str}
+        if client_oid:
+            body["clientOid"] = client_oid
+        return self._request("POST", "/api/v2/mix/order/place-tpsl-order", body=body)
+
+    def place_tp_order(self, symbol: str, size: float, trigger_price: float,
+                       hold_side: str, client_oid: str = None) -> dict:
+        """
+        Partial TP using a reduce-only limit order.
+        TPSL orders on one-way mode close the FULL position regardless of size.
+        A reduce-only limit order closes exactly the specified size.
+        """
+        # Close side is opposite to hold side
+        close_side = "sell" if hold_side == "long" else "buy"
+        try:
+            sym_info    = self.get_symbol_info(symbol)
+            price_place = int(sym_info.get("pricePlace", 4))
+            vol_place   = int(sym_info.get("volumePlace", 0))
+            price_str   = f"{trigger_price:.{price_place}f}"
+            size_str    = f"{size:.{vol_place}f}"
+        except Exception:
+            price_str = _fmt_price(trigger_price)
+            size_str  = _fmt_size(size)
+        body = {
+            "symbol":      _bg_symbol(symbol),
+            "productType": PRODUCT_TYPE,
+            "marginMode":  MARGIN_MODE,
+            "marginCoin":  MARGIN_COIN,
+            "size":        size_str,
+            "price":       price_str,
+            "side":        close_side,
+            "orderType":   "limit",
+            "force":       "gtc",
+            "reduceOnly":  "YES",
+        }
+        if client_oid:
+            body["clientOid"] = client_oid
+        print(f"  [EX] Placing partial TP limit: {close_side} {size_str} @ {price_str}")
+        return self._request("POST", "/api/v2/mix/order/place-order", body=body)
+
+    def cancel_tpsl_orders(self, symbol: str) -> bool:
+        try:
+            self._request("POST", "/api/v2/mix/order/cancel-plan-order",
+                          body={"symbol": _bg_symbol(symbol), "productType": PRODUCT_TYPE,
+                                "marginCoin": MARGIN_COIN})
+            return True
+        except Exception as e:
+            print(f"  cancel_tpsl error: {e}")
+            return False
+
+    def close_position(self, symbol: str, hold_side: str) -> bool:
+        try:
+            self._request("POST", "/api/v2/mix/order/close-positions",
+                          body={"symbol": _bg_symbol(symbol), "productType": PRODUCT_TYPE,
+                                "holdSide": hold_side})
+            return True
+        except Exception as e:
+            print(f"  close_position error: {e}")
+            return False
+
+    def get_order_fills(self, symbol: str, order_id: str) -> list:
+        try:
+            data = self._request("GET", "/api/v2/mix/order/fill-history",
+                                 params={"symbol": _bg_symbol(symbol),
+                                         "productType": PRODUCT_TYPE, "orderId": order_id})
+            return data.get("fillList", []) if isinstance(data, dict) else []
+        except Exception:
+            return []
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  TRADE STATE
+# ══════════════════════════════════════════════════════════════════════
+@dataclass
+class ActiveTrade:
+    symbol:      str
+    direction:   str
+    entry_price: float
+    size_total:  float
+    sl:          float
+    tp1:         float
+    tp2:         float
+    tp3:         float
+    leverage:    int
+    risk_usd:    float
+    score:       float
+    session:     str
+    confidence:  str
+    open_time:   float = field(default_factory=time.time)
+    sl_order_id: str   = ""
+    tp1_order_id:str   = ""
+    tp2_order_id:str   = ""
+    tp1_hit:     bool  = False
+    tp2_hit:     bool  = False
+    realised_pnl:float = 0.0
+    entry_equity:float = 0.0
+
+    @property
+    def hold_side(self) -> str:
+        return "long" if self.direction == "LONG" else "short"
+
+    @property
+    def size_tp1(self) -> float:
+        return round(self.size_total * TP1_CLOSE_PCT, 6)
+
+    @property
+    def size_tp2(self) -> float:
+        return round(self.size_total * TP2_CLOSE_PCT, 6)
+
+    @property
+    def size_remaining(self) -> float:
+        closed = (self.size_tp1 if self.tp1_hit else 0) +                  (self.size_tp2 if self.tp2_hit else 0)
+        return max(round(self.size_total - closed, 6), 0)
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  DAILY TRACKER
+# ══════════════════════════════════════════════════════════════════════
+class DailyTracker:
+    def __init__(self):
+        self._lock        = threading.Lock()
+        self.start_equity = 0.0
+        self.day          = ""
+        self.pnl_usd      = 0.0
+        self.trades_today = 0
+        self.wins         = 0
+        self.losses       = 0
+
+    def reset_if_new_day(self, equity: float):
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        if today != self.last_day:
-            self.daily_pnl_pct  = 0.0
-            self.daily_r_banked = 0.0
-            self.last_day = today
-
-    def record_pnl(self, pnl_pct: float, r_gained: float = 0.0):
         with self._lock:
-            self._reset_day_if_needed()
-            self.daily_pnl_pct  += pnl_pct
-            self.daily_r_banked += max(r_gained, 0.0)
-            if self.daily_pnl_pct <= -DAILY_LOSS_LIMIT * 100:
-                self.halted_until = time.time() + 86400
-                _m = (
-                    "\U0001f6a8 <b>DAILY LOSS LIMIT HIT</b>\n"
-                    f"P&L today: <b>{self.daily_pnl_pct:.1f}%</b>\n"
-                    f"Limit: {DAILY_LOSS_LIMIT*100:.0f}%\n\n"
-                    "\U0001f6d1 <b>All signals halted for 24 hours.</b>\n"
-                    "Close all positions. Step away. Review tomorrow."
-                )
-                send_telegram(_m)
+            if today != self.day:
+                self.day = today
+                self.start_equity = equity
+                self.pnl_usd = 0.0
+                self.trades_today = 0
+                self.wins = 0
+                self.losses = 0
+
+    def record(self, pnl: float):
+        with self._lock:
+            self.pnl_usd      += pnl
+            self.trades_today += 1
+            if pnl >= 0: self.wins   += 1
+            else:         self.losses += 1
 
     def is_halted(self) -> tuple:
         with self._lock:
-            self._reset_day_if_needed()
-        if time.time() < self.halted_until:
-            hrs = (self.halted_until - time.time()) / 3600
-            return True, f"Daily loss limit — {hrs:.1f}h remaining"
-        if self.daily_r_banked >= DAILY_R_TARGET:
-            return True, f"Daily R-target hit ({self.daily_r_banked:.1f}R \u2265 {DAILY_R_TARGET}R) \U0001f512"
-        if self.daily_pnl_pct <= -DAILY_LOSS_LIMIT * 100:
-            self.halted_until = time.time() + 86400
-            return True, f"Daily loss limit ({self.daily_pnl_pct:.1f}%)"
+            if self.start_equity > 0:
+                loss_pct = -self.pnl_usd / self.start_equity
+                if loss_pct >= DAILY_LOSS_LIMIT:
+                    return True, f"Daily loss limit hit ({loss_pct*100:.1f}%)"
         return False, ""
 
-    def open_risk_pct(self) -> float:
-        with self._lock:
-            return sum(t["risk_pct"] for t in self.open_trades.values())
 
-    def add_trade(self, symbol: str, risk_pct: float, direction: str):
-        with self._lock:
-            self.open_trades[symbol] = {
-                "risk_pct":  risk_pct,
-                "direction": direction,
-                "ts":        time.time(),
-            }
-
-    def remove_trade(self, symbol: str):
-        with self._lock:
-            self.open_trades.pop(symbol, None)
-
-    def check_open_risk(self) -> tuple:
-        total = self.open_risk_pct()
-        if total >= MAX_OPEN_RISK_PCT * 100:
-            return True, (
-                "\u26a0\ufe0f <b>MAX OPEN RISK REACHED</b>\n"
-                f"At risk: <b>{total:.1f}%</b> / {MAX_OPEN_RISK_PCT*100:.0f}% limit\n"
-                "No new signals until a position closes."
-            )
-        return False, ""
-
-    def news_status(self) -> tuple:
-        now_utc  = datetime.now(timezone.utc)
-        weekday  = now_utc.weekday()
-        now_min  = now_utc.hour * 60 + now_utc.minute
-        for (ev_weekday, ev_hour, ev_min, label) in MACRO_EVENTS:
-            if ev_weekday != -1 and ev_weekday != weekday:
-                continue
-            event_min = ev_hour * 60 + ev_min
-            diff      = event_min - now_min
-            if 0 <= diff <= NEWS_BLACKOUT_MIN:
-                return "blackout", (
-                    f"\U0001f6ab <b>NEWS BLACKOUT</b>\n"
-                    f"{label}\n"
-                    f"Event in <b>{diff}min</b> — signals suppressed.\n"
-                    "Consider tightening SL on open positions."
-                )
-            elif NEWS_BLACKOUT_MIN < diff <= NEWS_WARN_MIN:
-                return "warn", (
-                    f"\u23f0 <b>MACRO EVENT WARNING</b>\n"
-                    f"{label} in <b>{diff}min</b>\n"
-                    "Consider skipping new entries or reducing size."
-                )
-        return "clear", ""
-
-
-# Singleton — shared across all threads
-guard = RiskGuard()
-
-
-# ──────────────────────────────────────────────
-#  EXCHANGE  (Binance public — no keys needed)
-# ──────────────────────────────────────────────
-exchange     = ccxt.binance({"enableRateLimit": True, "timeout": 30_000})
-_ex_lock     = threading.Lock()   # ccxt is not thread-safe; serialize all calls
-
-def _ex_call(fn, *args, **kwargs):
-    """Thread-safe exchange call with simple retry."""
-    for attempt in range(3):
-        try:
-            with _ex_lock:
-                return fn(*args, **kwargs)
-        except ccxt.RateLimitExceeded:
-            time.sleep(2 ** attempt)
-        except Exception as e:
-            if attempt == 2:
-                raise
-            time.sleep(1)
-
-
-# ── Ticker cache: fetch ALL tickers in one call, reuse for pre-filter + score ──
-_ticker_cache:     dict = {}
-_ticker_cache_ts:  float = 0
-_TICKER_TTL        = 60   # refresh ticker snapshot every 60s
-
-def get_all_tickers() -> dict:
-    global _ticker_cache, _ticker_cache_ts
-    if time.time() - _ticker_cache_ts < _TICKER_TTL and _ticker_cache:
-        return _ticker_cache
-    try:
-        tickers = _ex_call(exchange.fetch_tickers)
-        _ticker_cache    = tickers
-        _ticker_cache_ts = time.time()
-        return tickers
-    except Exception as e:
-        print(f"Ticker fetch error: {e}")
-        return _ticker_cache
-
-
-def load_top_symbols(n: int = TOP_N_COINS) -> list:
-    """
-    Rank all USDT pairs by 24h volume. Returns list of (symbol, ticker_dict)
-    for the top-N, with stablecoins and leverage tokens removed.
-    """
-    print(f"  Ranking top {n} symbols by 24h volume...")
-    try:
-        _ex_call(exchange.load_markets)
-    except Exception as e:
-        print(f"  load_markets error: {e}")
-    tickers = get_all_tickers()
-    rows = []
-    for sym, t in tickers.items():
-        if not sym.endswith("/USDT"):
-            continue
-        base = sym.split("/")[0]
-        if base in STABLECOIN_BLACKLIST:
-            continue
-        if any(x in base for x in ["UP","DOWN","BEAR","BULL","3L","3S","2L","2S"]):
-            continue
-        vol = t.get("quoteVolume") or 0
-        if vol < MIN_VOLUME_USD:
-            continue
-        rows.append((sym, vol, t))
-    rows.sort(key=lambda x: x[1], reverse=True)
-    result = [(r[0], r[2]) for r in rows[:n]]
-    print(f"  Universe: {len(result)} symbols selected")
-    return result
-
-
-def fetch_ohlcv(symbol: str, tf: str, limit: int) -> Optional[pd.DataFrame]:
-    ttl = HTF_CACHE_TTL.get(tf, 0)   # 1h has no cache (always fresh)
-    cache_key = (symbol, tf)
-    if ttl > 0:
-        cached = _ohlcv_cache.get(cache_key)
-        if cached and (time.time() - cached[1]) < ttl:
-            return cached[0]
-    try:
-        raw = _ex_call(exchange.fetch_ohlcv, symbol, tf, limit=limit)
-        if len(raw) < 50:
-            return None
-        df = pd.DataFrame(raw, columns=["ts","Open","High","Low","Close","Vol"])
-        df["ts"] = pd.to_datetime(df["ts"], unit="ms")
-        df.set_index("ts", inplace=True)
-        df = df.astype(float)
-        if ttl > 0:
-            _ohlcv_cache[cache_key] = (df, time.time())
-        return df
-    except Exception as e:
-        print(f"  ⚠  {symbol} [{tf}] fetch: {e}")
-        return None
-
-
-# ══════════════════════════════════════════════════════════════
-#  SMART MONEY CONCEPTS — FVG · SWEEP · ORDER BLOCK
-#  Inspired by ICT / Craig Percoco methodology
-# ══════════════════════════════════════════════════════════════
-
-def find_fvgs(df: "pd.DataFrame", lookback: int = 30) -> list:
-    """
-    Detect Fair Value Gaps in the last N candles.
-    FVG = 3-candle imbalance. Price is magnetically drawn to fill these.
-    Returns list sorted by proximity to current price.
-    """
-    if len(df) < 4:
-        return []
-    price  = float(df["Close"].iloc[-1])
-    result = []
-    n = min(lookback, len(df) - 2)
-
-    for i in range(2, n + 2):
-        idx = len(df) - i
-        if idx < 2:
-            break
-        c0_high = float(df["High"].iloc[idx - 2])
-        c0_low  = float(df["Low"].iloc[idx - 2])
-        c2_high = float(df["High"].iloc[idx])
-        c2_low  = float(df["Low"].iloc[idx])
-        c2_close= float(df["Close"].iloc[idx])
-
-        # Bullish FVG: gap above (c0 high < c2 low)
-        if c0_high < c2_low:
-            size_pct = (c2_low - c0_high) / c2_close * 100
-            if size_pct > 0.08:
-                mid = (c2_low + c0_high) / 2
-                result.append({
-                    "type": "BULL", "top": c2_low, "bottom": c0_high,
-                    "mid": mid, "size_pct": round(size_pct, 3),
-                    "dist_pct": abs(mid - price) / price * 100,
-                    "above_price": mid > price,
-                })
-
-        # Bearish FVG: gap below (c0 low > c2 high)
-        elif c0_low > c2_high:
-            size_pct = (c0_low - c2_high) / c2_close * 100
-            if size_pct > 0.08:
-                mid = (c0_low + c2_high) / 2
-                result.append({
-                    "type": "BEAR", "top": c0_low, "bottom": c2_high,
-                    "mid": mid, "size_pct": round(size_pct, 3),
-                    "dist_pct": abs(mid - price) / price * 100,
-                    "above_price": mid > price,
-                })
-
-    # Sort by proximity
-    result.sort(key=lambda x: x["dist_pct"])
-    return result
-
-
-def get_fvg_tp(fvgs: list, direction: str, entry_price: float,
-               tp2_fallback: float, tp3_fallback: float, sl: float = 0.0) -> tuple[float, float]:
-    """
-    Find the nearest FVG midpoint in the trade direction.
-    Returns (tp2, tp3) — FVG-anchored when available, ATR fallback otherwise.
-    """
-    if not fvgs:
-        return tp2_fallback, tp3_fallback
-
-    if direction == "LONG":
-        # For longs, find bullish FVGs ABOVE entry (draws price up)
-        targets = [f for f in fvgs if f["type"] == "BULL" and f["mid"] > entry_price]
-        if not targets:
-            targets = [f for f in fvgs if f["above_price"] and f["mid"] > entry_price]
-    else:
-        # For shorts, find bearish FVGs BELOW entry (draws price down)
-        targets = [f for f in fvgs if f["type"] == "BEAR" and f["mid"] < entry_price]
-        if not targets:
-            targets = [f for f in fvgs if not f["above_price"] and f["mid"] < entry_price]
-
-    if not targets:
-        return tp2_fallback, tp3_fallback
-
-    # Sort by distance from entry
-    targets.sort(key=lambda x: abs(x["mid"] - entry_price))
-
-    tp2_fvg = targets[0]["mid"]   # nearest FVG midpoint = TP2
-    tp3_fvg = targets[-1]["mid"] if len(targets) > 1 else tp3_fallback  # furthest = TP3
-
-    # Only use FVG if it doesn't significantly degrade R/R vs ATR target
-    if sl > 0:
-        risk   = abs(entry_price - sl)
-        rr_fvg = abs(tp2_fvg     - entry_price) / risk if risk > 0 else 0
-        rr_atr = abs(tp2_fallback - entry_price) / risk if risk > 0 else 0
-        if rr_fvg < rr_atr * 0.85:
-            return tp2_fallback, tp3_fallback
-
-    max_dist = abs(entry_price - tp3_fallback) * 2.5
-    if abs(tp2_fvg - entry_price) > max_dist:
-        return tp2_fallback, tp3_fallback
-
-    return round(tp2_fvg, 8), round(tp3_fvg, 8)
-
-
-def detect_liquidity_sweep(df: "pd.DataFrame", lookback: int = 15) -> dict | None:
-    """
-    Detects a liquidity sweep on the last candle.
-    Sweep = price wicked beyond recent swing high/low then closed back inside.
-    This is Craig's key entry trigger — enter AFTER the stop hunt.
-    """
-    if len(df) < lookback + 2:
-        return None
-
-    recent     = df.iloc[-(lookback + 1):-1]
-    last       = df.iloc[-1]
-    swing_high = float(recent["High"].max())
-    swing_low  = float(recent["Low"].min())
-    hi, lo     = float(last["High"]), float(last["Low"])
-    cl         = float(last["Close"])
-
-    # Bearish sweep: wicked above swing high, closed below it
-    if hi > swing_high and cl < swing_high:
-        wick = (hi - swing_high) / swing_high * 100
-        if wick > 0.05:
-            return {"type": "BEAR_SWEEP", "level": swing_high,
-                    "wick_pct": round(wick, 3)}
-
-    # Bullish sweep: wicked below swing low, closed above it
-    if lo < swing_low and cl > swing_low:
-        wick = (swing_low - lo) / swing_low * 100
-        if wick > 0.05:
-            return {"type": "BULL_SWEEP", "level": swing_low,
-                    "wick_pct": round(wick, 3)}
-    return None
-
-
-def detect_order_block(df: "pd.DataFrame", lookback: int = 40) -> dict | None:
-    """
-    Finds the most recent Order Block — consolidation zone before a strong move.
-    Bullish OB: 3+ red candles → strong green candle (demand zone below price)
-    Bearish OB: 3+ green candles → strong red candle (supply zone above price)
-    """
-    if len(df) < lookback + 5:
-        return None
-
-    recent = df.iloc[-lookback:]
-    closes = recent["Close"].values.astype(float)
-    opens  = recent["Open"].values.astype(float)
-    highs  = recent["High"].values.astype(float)
-    lows   = recent["Low"].values.astype(float)
-    price  = closes[-1]
-
-    for i in range(3, len(recent) - 1):
-        body_size = abs(closes[i] - opens[i]) / opens[i] * 100
-
-        # Bullish OB: 3+ red candles then strong green
-        if closes[i] > opens[i] and body_size > 0.3:
-            if all(closes[j] < opens[j] for j in range(i-3, i)):
-                ob_high = highs[i-1]; ob_low = lows[i-1]
-                if ob_high < price:  # OB must be below current price
-                    return {"type": "BULL_OB", "top": ob_high, "bottom": ob_low,
-                            "mid": (ob_high + ob_low) / 2}
-
-        # Bearish OB: 3+ green candles then strong red
-        if closes[i] < opens[i] and body_size > 0.3:
-            if all(closes[j] > opens[j] for j in range(i-3, i)):
-                ob_high = highs[i-1]; ob_low = lows[i-1]
-                if ob_low > price:   # OB must be above current price
-                    return {"type": "BEAR_OB", "top": ob_high, "bottom": ob_low,
-                            "mid": (ob_high + ob_low) / 2}
-    return None
-
-# ──────────────────────────────────────────────
-#  INDICATORS  (pandas_ta)
-# ──────────────────────────────────────────────
-def enrich(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    c, h, l, v = df["Close"], df["High"], df["Low"], df["Vol"]
-
-    # Trend
-    df["ema20"]  = ta.ema(c, length=20)
-    df["ema50"]  = ta.ema(c, length=50)
-    df["ema200"] = ta.ema(c, length=200)
-
-    # Momentum
-    df["rsi"] = ta.rsi(c, length=14)
-
-    # MACD — column names vary by pandas_ta version; detect by prefix
-    macd = ta.macd(c, fast=12, slow=26, signal=9)
-    if macd is not None:
-        macd_col  = [col for col in macd.columns if col.startswith("MACD_")][0]
-        macds_col = [col for col in macd.columns if col.startswith("MACDs")][0]
-        macdh_col = [col for col in macd.columns if col.startswith("MACDh")][0]
-        df["macd"]   = macd[macd_col]
-        df["macd_s"] = macd[macds_col]
-        df["macd_h"] = macd[macdh_col]
-    else:
-        df["macd"] = df["macd_s"] = df["macd_h"] = 0.0
-
-    # Stochastic RSI — column names vary by version
-    stoch = ta.stochrsi(c, length=14)
-    if stoch is not None:
-        k_cols = [col for col in stoch.columns if col.lower().endswith("k")]
-        d_cols = [col for col in stoch.columns if col.lower().endswith("d")]
-        df["stoch_k"] = stoch[k_cols[0]] if k_cols else 50
-        df["stoch_d"] = stoch[d_cols[0]] if d_cols else 50
-    else:
-        df["stoch_k"] = df["stoch_d"] = 50
-
-    # Volatility
-    df["atr"]    = ta.atr(h, l, c, length=14)
-    bb           = ta.bbands(c, length=20, std=2)
-
-    # ── Bollinger column names differ across pandas_ta versions
-    #    Try explicit names first, then fall back to positional detection
-    def _bb_col(bb_df, prefix):
-        """Find a bbands column by prefix (BBU/BBM/BBL/BBP), version-safe."""
-        for col in bb_df.columns:
-            if col.startswith(prefix):
-                return bb_df[col]
-        raise KeyError(f"Could not find bbands column '{prefix}' in {list(bb_df.columns)}")
-
-    df["bb_up"]  = _bb_col(bb, "BBU")
-    df["bb_mid"] = _bb_col(bb, "BBM")
-    df["bb_lo"]  = _bb_col(bb, "BBL")
-    df["bb_pct"] = _bb_col(bb, "BBP")   # 0=lower band, 1=upper band
-
-    # Volume
-    df["vol_ma20"] = ta.sma(v, length=20)
-    df["vol_ratio"] = v / df["vol_ma20"].replace(0, float("nan"))
-
-    # Squeeze momentum (TTM Squeeze proxy)
-    kc           = ta.kc(h, l, c, length=20, scalar=1.5)
-    if kc is not None:
-        def _kc_col(kc_df, prefix):
-            for col in kc_df.columns:
-                if col.startswith(prefix):
-                    return kc_df[col]
-            return None
-        kc_upper = _kc_col(kc, "KCU")
-        kc_lower = _kc_col(kc, "KCL")
-        if kc_upper is not None and kc_lower is not None:
-            df["sq_on"]  = (df["bb_up"] < kc_upper) & (df["bb_lo"] > kc_lower)
-            df["sq_off"] = ~df["sq_on"]
-        else:
-            df["sq_on"]  = False
-            df["sq_off"] = True
-    else:
-        df["sq_on"]  = False
-        df["sq_off"] = True
-
-    # Ichimoku (simplified) — senkou lines are shifted forward; NaN-safe
-    try:
-        nine_hi  = h.rolling(9).max()
-        nine_lo  = l.rolling(9).min()
-        df["tenkan"]   = (nine_hi + nine_lo) / 2
-        df["kijun"]    = (h.rolling(26).max() + l.rolling(26).min()) / 2
-        # Use shift(-26) so future cloud aligns with current candle index
-        senkou_a_raw   = ((df["tenkan"] + df["kijun"]) / 2).shift(-26)
-        senkou_b_raw   = ((h.rolling(52).max() + l.rolling(52).min()) / 2).shift(-26)
-        # Fill with last valid value so iloc[-1] always has a number
-        df["senkou_a"] = senkou_a_raw.ffill().bfill()
-        df["senkou_b"] = senkou_b_raw.ffill().bfill()
-    except Exception:
-        df["tenkan"] = df["kijun"] = df["senkou_a"] = df["senkou_b"] = float("nan")
-
-    # OBV
-    df["obv"]    = ta.obv(c, v)
-    df["obv_ema"] = ta.ema(df["obv"], length=20)
-
-    # Williams %R
-    df["willr"]  = ta.willr(h, l, c, length=14)
-
-    # ADX — column names vary by pandas_ta version
-    adx = ta.adx(h, l, c, length=14)
-    if adx is not None:
-        adx_col = [col for col in adx.columns if col.startswith("ADX")][0]
-        dmp_col = [col for col in adx.columns if col.startswith("DMP")][0]
-        dmn_col = [col for col in adx.columns if col.startswith("DMN")][0]
-        df["adx"] = adx[adx_col]
-        df["dmp"] = adx[dmp_col]
-        df["dmn"] = adx[dmn_col]
-    else:
-        df["adx"] = df["dmp"] = df["dmn"] = 0.0
-
-    # Candle patterns
-    df["doji"]   = (abs(c - df["Open"]) / (h - l + 1e-9)) < 0.1
-    df["bull_engulf"] = (df["Open"].shift(1) > c.shift(1)) & (df["Open"] < c) & \
-                        (df["Open"] < c.shift(1)) & (c > df["Open"].shift(1))
-    df["bear_engulf"] = (df["Open"].shift(1) < c.shift(1)) & (df["Open"] > c) & \
-                        (df["Open"] > c.shift(1)) & (c < df["Open"].shift(1))
-
-    return df
-
-
-# ──────────────────────────────────────────────
-#  SIGNAL SCORING  (0–10 composite)
-# ──────────────────────────────────────────────
-@dataclass
-class SignalResult:
-    symbol:       str
-    direction:    str          # LONG / SHORT
-    score:        float
-    confidence:   str
-    price:        float
-    entry:        float
-    tp1:          float
-    tp2:          float
-    tp3:          float
-    sl:           float
-    rr:           float
-    atr:          float
-    regime:       str = "RANGING"   # TRENDING / RANGING / VOLATILE
-    reasons:      list[str] = field(default_factory=list)
-    # indicator snapshot
-    rsi:          float = 0
-    macd_h:       float = 0
-    adx:          float = 0
-    vol_ratio:    float = 0
-    bb_pct:       float = 0
-    willr:        float = 0
-    squeeze:      bool  = False
-    obv_rising:   bool  = False
-    above_cloud:  bool  = False
-    pct_24h:      float = 0
-
-
-def _f(val, default=0.0):
-    """Null-safe float conversion — returns default for None/NaN.
-    Pass default=None to get None back instead of 0.0 for missing values."""
-    if val is None:
-        return default
-    try:
-        v = float(val)
-        if v != v:   # NaN
-            return default
-        return v
-    except (TypeError, ValueError):
-        return default
-
-def _b(val, default=False) -> bool:
-    """Null-safe bool conversion."""
-    if val is None:
-        return default
-    try:
-        v = bool(val)
-        return v
-    except:
-        return default
-
-
-def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.DataFrame,
-                  ticker: dict) -> Optional[SignalResult]:
-    """
-    Two-gate scoring system:
-      Gate 1 — Trend alignment  (always-on indicators, establish direction)
-      Gate 2 — Confirmation     (momentum/volume/pattern indicators)
-    Signal fires when: total_score >= MIN_SCORE AND confirmations >= MIN_CONFIRMATIONS
-    """
-    r1  = df1h.iloc[-1]
-    r4  = df4h.iloc[-1]
-    rd  = df1d.iloc[-1]
-    price = _f(r1["Close"])
-    if price <= 0:
-        return None
-
-    long_pts  = 0.0
-    short_pts = 0.0
-    long_confirms  = 0
-    short_confirms = 0
-    reasons_l = []
-    reasons_s = []
-    score_regime_mult = 1.0  # default — updated by regime block below
-
-    # ════════════════════════════════════════════
-    # GATE 1 — TREND  (always fires one side, max 4.5 pts)
-    # These always contribute — they establish direction bias
-    # ════════════════════════════════════════════
-
-    ema200_1h = _f(r1.get("ema200"))
-    ema200_4h = _f(r4.get("ema200"))
-    ema50_1d  = _f(rd.get("ema50"))
-    ema20_1h  = _f(r1.get("ema20"))
-    ema50_1h  = _f(r1.get("ema50"))
-
-    if ema200_1h > 0:
-        if price > ema200_1h: long_pts  += 0.8; reasons_l.append("Price > EMA200(1h)")
-        else:                  short_pts += 0.8; reasons_s.append("Price < EMA200(1h)")
-
-    if ema200_4h > 0:
-        if price > ema200_4h: long_pts  += 1.4; reasons_l.append("Price > EMA200(4h)")
-        else:                  short_pts += 1.4; reasons_s.append("Price < EMA200(4h)")
-
-    if ema50_1d > 0:
-        if price > ema50_1d:  long_pts  += 1.6; reasons_l.append("Price > EMA50(Daily)")
-        else:                  short_pts += 1.6; reasons_s.append("Price < EMA50(Daily)")
-
-    # EMA 20/50 cross on 1h (shorter-term momentum alignment)
-    if ema20_1h > 0 and ema50_1h > 0:
-        if ema20_1h > ema50_1h: long_pts  += 0.5; reasons_l.append("EMA20 > EMA50(1h)")
-        else:                    short_pts += 0.5; reasons_s.append("EMA20 < EMA50(1h)")
-
-    # Ichimoku Cloud
-    sa1 = _f(r1.get("senkou_a"), None)
-    sb1 = _f(r1.get("senkou_b"), None)
-    above_cloud = below_cloud = False
-    if sa1 and sb1 and sa1 > 0 and sb1 > 0:
-        cloud_top = max(sa1, sb1); cloud_bot = min(sa1, sb1)
-        if price > cloud_top:
-            above_cloud = True
-            long_pts  += 1.0; reasons_l.append("Above Kumo cloud")
-        elif price < cloud_bot:
-            below_cloud = True
-            short_pts += 1.0; reasons_s.append("Below Kumo cloud")
-        # inside cloud = no point awarded (ambiguous)
-
-    # ════════════════════════════════════════════
-    # GATE 2 — CONFIRMATION  (only fires when condition is met)
-    # Each indicator that fires adds to confirms count
-    # ════════════════════════════════════════════
-
-    # RSI
-    rsi1h = _f(r1.get("rsi"), 50.0)
-    rsi4h = _f(r4.get("rsi"), 50.0)
-    if rsi1h > 50 and rsi4h > 50:
-        long_pts += 0.8; long_confirms += 1; reasons_l.append(f"RSI bullish {rsi1h:.0f} (1h+4h)")
-    elif rsi1h < 50 and rsi4h < 50:
-        short_pts += 0.8; short_confirms += 1; reasons_s.append(f"RSI bearish {rsi1h:.0f} (1h+4h)")
-    if rsi1h < 38:
-        long_pts += 0.5; long_confirms += 1; reasons_l.append(f"RSI oversold {rsi1h:.0f}")
-    elif rsi1h > 62:
-        short_pts += 0.5; short_confirms += 1; reasons_s.append(f"RSI overbought {rsi1h:.0f}")
-
-    # MACD
-    mh1 = _f(r1.get("macd_h")); ms1 = _f(r1.get("macd_s")); mc1 = _f(r1.get("macd"))
-    mh4 = _f(r4.get("macd_h"))
-    if mh1 > 0 and mc1 > ms1:
-        long_pts += 0.7; long_confirms += 1; reasons_l.append("MACD bullish crossover(1h)")
-    elif mh1 < 0 and mc1 < ms1:
-        short_pts += 0.7; short_confirms += 1; reasons_s.append("MACD bearish crossover(1h)")
-    if mh4 > 0:
-        long_pts += 0.4; long_confirms += 1; reasons_l.append("MACD hist positive(4h)")
-    elif mh4 < 0:
-        short_pts += 0.4; short_confirms += 1; reasons_s.append("MACD hist negative(4h)")
-
-    # Stochastic RSI
-    sk = _f(r1.get("stoch_k"), 50.0); sd = _f(r1.get("stoch_d"), 50.0)
-    if sk > sd and sk < 80 and sk > 20:
-        long_pts += 0.6; long_confirms += 1; reasons_l.append(f"StochRSI bullish K={sk:.0f}")
-    elif sk < sd and sk > 20 and sk < 80:
-        short_pts += 0.6; short_confirms += 1; reasons_s.append(f"StochRSI bearish K={sk:.0f}")
-
-    # Volume spike
-    vr1h = _f(r1.get("vol_ratio"), 1.0)
-    vr4h = _f(r4.get("vol_ratio"), 1.0)
-    if vr1h > 1.4:
-        long_pts += 0.4; short_pts += 0.4   # volume confirms either direction
-        long_confirms += 1; short_confirms += 1
-        reasons_l.append(f"Volume spike {vr1h:.1f}x")
-        reasons_s.append(f"Volume spike {vr1h:.1f}x")
-    if vr4h > 1.3:
-        long_pts += 0.3; short_pts += 0.3
-        reasons_l.append(f"Vol spike(4h) {vr4h:.1f}x")
-
-    # OBV
-    obv_val = _f(r1.get("obv")); obv_ema_val = _f(r1.get("obv_ema"))
-    if obv_ema_val != 0:
-        if obv_val > obv_ema_val:
-            long_pts += 0.7; long_confirms += 1; reasons_l.append("OBV trending up")
-        else:
-            short_pts += 0.7; short_confirms += 1; reasons_s.append("OBV trending down")
-
-    # ADX
-    adx_val = _f(r1.get("adx")); dmp = _f(r1.get("dmp")); dmn = _f(r1.get("dmn"))
-    if adx_val > 20:   # lowered from 25 — catches more trending moves
-        if dmp > dmn:
-            long_pts += 0.6; long_confirms += 1; reasons_l.append(f"ADX {adx_val:.0f} +DI dominant")
-        else:
-            short_pts += 0.6; short_confirms += 1; reasons_s.append(f"ADX {adx_val:.0f} -DI dominant")
-
-    # Bollinger Band squeeze / expansion
-    bb_pct = _f(r1.get("bb_pct"), 0.5)
-    if bb_pct < 0.2:
-        long_pts += 0.6; long_confirms += 1; reasons_l.append(f"BB oversold zone {bb_pct:.2f}")
-    elif bb_pct > 0.8:
-        short_pts += 0.6; short_confirms += 1; reasons_s.append(f"BB overbought zone {bb_pct:.2f}")
-
-    # TTM Squeeze release
-    sq_on_prev = _b(df1h.iloc[-2].get("sq_on")) if len(df1h) > 1 else False
-    sq_off_cur = _b(r1.get("sq_off"))
-    squeeze_firing = sq_off_cur and sq_on_prev
-    if squeeze_firing:
-        if mh1 > 0:
-            long_pts += 1.2; long_confirms += 1; reasons_l.append("TTM Squeeze released LONG")
-        else:
-            short_pts += 1.2; short_confirms += 1; reasons_s.append("TTM Squeeze released SHORT")
-
-    # Williams %R
-    wr = _f(r1.get("willr"), -50.0)
-    if wr < -80:
-        long_pts += 0.5; long_confirms += 1; reasons_l.append(f"W%R deeply oversold {wr:.0f}")
-    elif wr > -20:
-        short_pts += 0.5; short_confirms += 1; reasons_s.append(f"W%R deeply overbought {wr:.0f}")
-
-    # Candle patterns
-    if _b(r1.get("bull_engulf")):
-        long_pts += 0.5; long_confirms += 1; reasons_l.append("Bull engulfing candle")
-    if _b(r1.get("bear_engulf")):
-        short_pts += 0.5; short_confirms += 1; reasons_s.append("Bear engulfing candle")
-
-    # ════════════════════════════════════════════
-    # DECIDE DIRECTION + APPLY GATES
-    # ════════════════════════════════════════════
-    TRUE_MAX_PTS = 11.9   # calibrated achievable max (ADX bonus applied post-normalisation)
-    MIN_CONFIRMATIONS = 2  # need at least 2 confirmation indicators to agree
-
-    if long_pts >= short_pts:
-        direction  = "LONG"
-        raw_pts    = long_pts
-        confirms   = long_confirms
-        reasons    = reasons_l
-    else:
-        direction  = "SHORT"
-        raw_pts    = short_pts
-        confirms   = short_confirms
-        reasons    = reasons_s
-
-    # ── Momentum filter: price must be moving in signal direction ──
-    # Check last 2 1h candles — are they closing in our direction?
-    if len(df1h) >= 3:
-        c1 = float(df1h["Close"].iloc[-1])
-        c2 = float(df1h["Close"].iloc[-2])
-        c3 = float(df1h["Close"].iloc[-3])
-        price_rising = c1 > c2 or c2 > c3   # at least 1 of last 2 closes up
-        price_falling = c1 < c2 or c2 < c3  # at least 1 of last 2 closes down
-        if direction == "LONG" and not price_rising:
-            return None   # stale long signal — price not cooperating
-        if direction == "SHORT" and not price_falling:
-            return None   # stale short signal — price not cooperating
-
-    score = round(min(raw_pts / TRUE_MAX_PTS * 10, 10.0), 2)
-
-    # Apply regime multiplier — RANGING reduces effective score
-    score = round(score * score_regime_mult, 2)
-
-    if score < MIN_SCORE:
-        return None
-    if confirms < MIN_CONFIRMATIONS:
-        return None
-
-    # Night session gate: 00:00-06:00 UTC → only score ≥ 6.5
-    from datetime import datetime, timezone as _tz
-    _hour = datetime.now(_tz.utc).hour
-    if 0 <= _hour < 6 and score < 6.5:
-        return None
-
-    # ── HTF Bias filter — only trade WITH the daily trend ────────
-    htf_bias, bias_reason = get_htf_bias()
-    # LONG bias → longs only
-    # SHORT bias → shorts only (confirmed BTC downtrend)
-    # NEUTRAL → longs only (crypto is long-biased, shorts in chop = low edge)
-    if htf_bias == "SHORT" and direction == "LONG":
-        return None
-    if htf_bias == "LONG" and direction == "SHORT":
-        return None
-    if htf_bias == "NEUTRAL" and direction == "SHORT":
-        return None  # no shorts in choppy/neutral market
-
-        # ── Trend quality: reject extended / chasing entries ────────
-    try:
-        high_30      = float(df1d["High"].tail(30).max())
-        low_30       = float(df1d["Low"].tail(30).min())
-        rng_30       = high_30 - low_30
-        if rng_30 > 0:
-            pos_in_range = (price - low_30) / rng_30   # 0=bottom, 1=top
-            adx_now      = float(df1h["ADX"].iloc[-1]) if "ADX" in df1h.columns else 25
-            adx_prev     = float(df1h["ADX"].iloc[-4]) if "ADX" in df1h.columns else 25
-            adx_rising   = adx_now > adx_prev + 1.0
-            if direction == "LONG"  and pos_in_range > 0.88 and not adx_rising:
-                return None   # price near 30d high and ADX not expanding — extended
-            if direction == "SHORT" and pos_in_range < 0.12 and not adx_rising:
-                return None   # price near 30d low and ADX not expanding — oversold
-    except Exception:
-        pass
-
-    # ── Market Regime — adapt TP3 and risk to conditions ──────
-    regime, adx, atr_mult, regime_reason = get_market_regime()
-
-    # Per-coin ADX regime — replaces blunt global BTC regime block
-    # ADX rising on THIS coin's 1h = trend is accelerating = bonus points
-    adx_1h     = _f(r1.get("adx"), 0)
-    adx_1h_prev= _f(df1h.iloc[-4].get("adx"), 0) if len(df1h) > 4 else adx_1h
-    adx_rising  = adx_1h > adx_1h_prev + 1.0
-    adx_strong  = adx_1h > 25
-
-    if adx_strong and adx_rising:
-        # Coin is in strong accelerating trend — big bonus
-        long_pts  += 1.5; short_pts += 1.5
-        reasons_l.append(f"ADX strong+rising {adx_1h:.0f}↑")
-        reasons_s.append(f"ADX strong+rising {adx_1h:.0f}↑")
-    elif adx_strong:
-        # Strong trend but not accelerating — modest bonus
-        long_pts  += 0.8; short_pts += 0.8
-        reasons_l.append(f"ADX strong {adx_1h:.0f}")
-        reasons_s.append(f"ADX strong {adx_1h:.0f}")
-    elif adx_1h < 15:
-        # Very choppy — penalise but don't block (global regime handles hard blocks)
-        long_pts  = long_pts  * 0.7
-        short_pts = short_pts * 0.7
-
-    # Macro regime: skip VOLATILE spikes, allow RANGING with penalty already applied
-    # RANGING penalty — reduces score so only strong signals survive
-    # Hard block caused zero signals in quiet markets (BTC ADX < 25)
-    # Penalty means FET-style 6.6 would need ~8.5 raw to pass — effectively filtered
-    if regime == "RANGING":
-        score_regime_mult = 0.65  # requires much stronger signal to pass MIN_SCORE
-    elif regime == "VOLATILE" and atr_mult > 2.5:
-        return None  # still hard-block extreme volatility
-    else:
-        score_regime_mult = 1.0
-
-    reasons.append(f"Regime: {regime} ADX={adx:.0f}")
-
-    # ── ATR-based levels ──
-    atr = _f(r1.get("atr"))
-    if atr <= 0:
-        atr = price * 0.012
-
-    # Regime-adaptive TP3:
-    # TRENDING (ADX>25): full 5x ATR runner
-    # RANGING  (ADX<20): no runner — exit fully at TP2
-    # VOLATILE (ATR spike): smaller 3x ATR runner
-    _tp3_mult = TP3_MULT
-    if regime == "RANGING":  _tp3_mult = TP2_MULT + 0.5  # slightly beyond TP2 — no full runner
-    elif regime == "VOLATILE": _tp3_mult = 3.0
-
-    # ── Structure-based SL: use nearest swing level within 2×ATR ──
-    # Falls back to ATR-based if no structure found nearby
-    atr_sl_long  = price - atr * SL_MULT
-    atr_sl_short = price + atr * SL_MULT
-
-    swing_lows_sl  = _fractal_lows(df1h, n=3)
-    swing_highs_sl = _fractal_highs(df1h, n=3)
-    max_sl_dist    = atr * 2.0   # never look further than 2×ATR for structure
-
-    if direction == "LONG":
-        # Find nearest swing low BELOW price within 2×ATR
-        sl_candidates = [l for l in swing_lows_sl
-                         if l < price and (price - l) <= max_sl_dist
-                         and (price - l) >= atr * 0.5]  # min 0.5×ATR away
-        if sl_candidates:
-            struct_sl = max(sl_candidates) * 0.999  # 0.1% below structure
-            # Use structure SL if tighter than ATR SL (better R/R)
-            sl = round(struct_sl if struct_sl > atr_sl_long else atr_sl_long, 8)
-            if struct_sl > atr_sl_long:
-                reasons.append(f"SL @ swing low") if 'reasons' in dir() else None
-        else:
-            sl = round(atr_sl_long, 8)
-        tp1 = round(price + atr * TP1_MULT, 8)
-        tp2 = round(price + atr * TP2_MULT, 8)
-        tp3 = round(price + atr * _tp3_mult, 8)
-    else:
-        # Find nearest swing high ABOVE price within 2×ATR
-        sl_candidates = [h for h in swing_highs_sl
-                         if h > price and (h - price) <= max_sl_dist
-                         and (h - price) >= atr * 0.5]
-        if sl_candidates:
-            struct_sl = min(sl_candidates) * 1.001  # 0.1% above structure
-            sl = round(struct_sl if struct_sl < atr_sl_short else atr_sl_short, 8)
-        else:
-            sl = round(atr_sl_short, 8)
-        tp1 = round(price - atr * TP1_MULT, 8)
-        tp2 = round(price - atr * TP2_MULT, 8)
-        tp3 = round(price - atr * _tp3_mult, 8)
-
-    risk   = abs(price - sl)
-    reward = abs(tp2 - price)
-    rr     = round(reward / risk, 2) if risk > 0 else 0
-    if rr < MIN_RR:
-        return None
-
-    # APEX gate: score >= 8.5 requires a recent liquidity sweep
-    # This ensures we only take the highest-quality SMC entries
-    apex_qualified = True
-    if score >= 8.5:
-        # Check for sweep in last 5 candles
-        sweep_recent = None
-        for _sw_lookback in range(1, 6):
-            _sw_slice = df1h.iloc[:-_sw_lookback] if _sw_lookback > 0 else df1h
-            sweep_recent = detect_liquidity_sweep(_sw_slice, lookback=15)
-            if sweep_recent:
-                break
-        if not sweep_recent:
-            # Downgrade to ELITE instead of blocking entirely
-            score = min(score, 8.4)
-            apex_qualified = False
-
-    if score >= 8.5:   confidence = "💥 APEX" + (" 🎯" if apex_qualified else "")
-    elif score >= 7.0: confidence = "🔥 ELITE"
-    elif score >= 6.0: confidence = "⚡ HIGH"
-    elif score >= 5.0: confidence = "✅ MEDIUM"
-    else:              confidence = "🔹 LOW"
-
-    pct_24h = 0.0
-    if ticker:
-        try: pct_24h = round(float(ticker.get("percentage") or 0), 2)
-        except: pass
-
-    return SignalResult(
-        symbol=symbol, direction=direction, score=score,
-        confidence=confidence, price=price, entry=price,
-        tp1=tp1, tp2=tp2, tp3=tp3, sl=sl, rr=rr, atr=round(atr, 8),
-        regime=regime,
-        reasons=reasons[:6],
-        rsi=round(rsi1h, 1), macd_h=round(mh1, 4), adx=round(adx_val, 1),
-        vol_ratio=round(vr1h, 2), bb_pct=round(bb_pct, 2), willr=round(wr, 1),
-        squeeze=squeeze_firing, obv_rising=(obv_val > obv_ema_val if obv_ema_val != 0 else False),
-        above_cloud=above_cloud, pct_24h=pct_24h,
-    )
-
-
-def pre_filter(ticker: dict) -> tuple:
-    """
-    Quick pre-filter before expensive OHLCV fetch.
-    Returns (passes: bool, reason: str)
-    Volume check guarantees liquidity — trade count removed
-    as Binance doesn't reliably return it.
-    """
-    vol = ticker.get("quoteVolume") or 0
-    pct = abs(ticker.get("percentage") or 0)
-
-    if vol < MIN_VOLUME_USD:
-        return False, f"vol ${vol/1e6:.1f}M < ${MIN_VOLUME_USD/1e6:.0f}M"
-    if pct < MIN_PRICE_CHANGE:
-        return False, f"move {pct:.2f}% < {MIN_PRICE_CHANGE}%"
-    return True, "ok"
-
-
-def _fractal_highs(df: "pd.DataFrame", n: int = 2) -> list:
-    """
-    Return list of fractal high prices from df.
-    A fractal high at index i: df.High[i] > all of df.High[i-n:i] and df.High[i+1:i+n+1]
-    Uses last 100 candles only for performance.
-    """
-    highs = []
-    data  = df["High"].values[-100:]
-    for i in range(n, len(data) - n):
-        if all(data[i] > data[i-j] for j in range(1, n+1)) and            all(data[i] > data[i+j] for j in range(1, n+1)):
-            highs.append(float(data[i]))
-    return sorted(set(highs))
-
-def _fractal_lows(df: "pd.DataFrame", n: int = 2) -> list:
-    """
-    Return list of fractal low prices from df.
-    A fractal low at index i: df.Low[i] < all of df.Low[i-n:i] and df.Low[i+1:i+n+1]
-    """
-    lows = []
-    data = df["Low"].values[-100:]
-    for i in range(n, len(data) - n):
-        if all(data[i] < data[i-j] for j in range(1, n+1)) and            all(data[i] < data[i+j] for j in range(1, n+1)):
-            lows.append(float(data[i]))
-    return sorted(set(lows))
-
-
-_DEBUG_COIN = "BTC/USDT"  # print full trace for this coin each cycle
-
-def analyse_one(sym: str, ticker: dict) -> Optional["SignalResult"]:
-    """
-    Full pipeline for one symbol.
-    Layers: pre-filter → session mult → indicators → SMC (FVG/sweep/OB)
-    """
-    passes, reason = pre_filter(ticker)
-    if not passes:
-        return None  # pre_filter blocked
-
-    session_name, session_mult = get_session()
-
-    # ── Late-night session gate ──────────────────────────────
-    # Between 00:00–06:00 UTC (dead zone), only ELITE signals (≥7.0) allowed
-    # This avoids low-liquidity noise trades while you sleep
-
-    df1h = fetch_ohlcv(sym, "1h", 200)
-    if df1h is None:
-        return None
-    df4h = fetch_ohlcv(sym, "4h", 150)
-    df1d = fetch_ohlcv(sym, "1d", 100)
-    if df4h is None or df1d is None:
-        return None
-
-    try:
-        df1h = enrich(df1h)
-        df4h = enrich(df4h)
-        df1d = enrich(df1d)
-
-        result = score_symbol(sym, df1h, df4h, df1d, ticker)
-        if result is None:
-            return None
-
-        # ── Session score multiplier ──────────────────────────────
-        result.score = round(min(result.score * session_mult, 10.0), 2)
-        if sym == _DEBUG_COIN:
-            print(f"  [DEBUG] {sym}: after session mult ({session_name} x{session_mult}): score={result.score}")
-
-        # Re-check MIN_SCORE after session mult — DEAD session (0.8x) can drop below threshold
-        if result.score < MIN_SCORE:
-            return None
-
-        # ── SMC confluence bonuses ────────────────────────────────
-        sweep   = detect_liquidity_sweep(df1h, lookback=15)
-        ob      = detect_order_block(df1h, lookback=40)
-        fvgs    = find_fvgs(df1h, lookback=30)
-
-        sweep_bonus = 0.0
-        ob_bonus    = 0.0
-        fvg_used    = False
-
-        if sweep:
-            if result.direction == "LONG"  and sweep["type"] == "BULL_SWEEP":
-                sweep_bonus = 1.2
-                result.reasons.insert(0, f"\u26a1 Liq sweep LONG (wick {sweep['wick_pct']}%)")
-            elif result.direction == "SHORT" and sweep["type"] == "BEAR_SWEEP":
-                sweep_bonus = 1.2
-                result.reasons.insert(0, f"\u26a1 Liq sweep SHORT (wick {sweep['wick_pct']}%)")
-
-        if ob:
-            ob_dist = abs(ob["mid"] - result.entry) / result.entry * 100
-            if ob_dist < 1.5:
-                if result.direction == "LONG"  and ob["type"] == "BULL_OB":
-                    ob_bonus = 0.6
-                    result.reasons.append(f"\U0001f4e6 Bullish OB @ {fmt_price(ob['mid'])}")
-                elif result.direction == "SHORT" and ob["type"] == "BEAR_OB":
-                    ob_bonus = 0.6
-                    result.reasons.append(f"\U0001f4e6 Bearish OB @ {fmt_price(ob['mid'])}")
-
-        result.score = round(min(result.score + sweep_bonus + ob_bonus, 10.0), 2)
-
-        # ── Structure-anchored TPs ────────────────────────────────
-        # Priority: 1) Fractal swing high/low  2) FVG midpoint  3) ATR fallback
-        swing_highs = _fractal_highs(df1h, n=2)  # proper fractal detection
-        swing_lows  = _fractal_lows(df1h,  n=2)
-        risk        = abs(result.entry - result.sl)
-
-        if result.direction == "LONG" and swing_highs:
-            # Nearest fractal high ABOVE entry with min 1.5R
-            candidates = sorted([h for h in swing_highs if h > result.entry * 1.003])
-            for sh in candidates:
-                rr = (sh - result.entry) / risk if risk > 0 else 0
-                if rr >= 1.5:
-                    result.tp2 = round(sh, 8)
-                    result.tp3 = round(sh * 1.015, 8)  # TP3 = 1.5% beyond swing
-                    result.reasons.append("🎯 TP = fractal resistance")
-                    break
-
-        elif result.direction == "SHORT" and swing_lows:
-            # Nearest fractal low BELOW entry with min 1.5R
-            candidates = sorted([l for l in swing_lows if l < result.entry * 0.997],
-                                 reverse=True)
-            for sl_sw in candidates:
-                rr = (result.entry - sl_sw) / risk if risk > 0 else 0
-                if rr >= 1.5:
-                    result.tp2 = round(sl_sw, 8)
-                    result.tp3 = round(sl_sw * 0.985, 8)
-                    result.reasons.append("🎯 TP = fractal support")
-                    break
-
-        # FVG refinement on top of swing target
-        tp2_fvg, tp3_fvg = get_fvg_tp(
-            fvgs, result.direction, result.entry, result.tp2, result.tp3,
-            result.sl
-        )
-        if tp2_fvg != result.tp2:
-            fvg_used   = True
-            result.tp2 = tp2_fvg
-            result.tp3 = tp3_fvg
-            result.reasons.append("🎯 TP2 = FVG midpoint")
-
-        # ── Rebuild R/R with new TP2 ──────────────────────────────
-        risk   = abs(result.entry - result.sl)
-        reward = abs(result.tp2   - result.entry)
-        result.rr = round(reward / risk, 2) if risk > 0 else result.rr
-
-        # Recheck MIN_RR with FVG-adjusted TP
-        if result.rr < MIN_RR:
-            if sym == _DEBUG_COIN:
-                print(f"  [DEBUG] {sym}: failed RR check: {result.rr} < {MIN_RR}")
-            return None
-
-        # ── Final confidence label ────────────────────────────────
-        if result.score >= 8.0:   result.confidence = "\U0001f4a5 APEX"
-        elif result.score >= 7.0: result.confidence = "\U0001f525 ELITE"
-        elif result.score >= 5.5: result.confidence = "\u26a1 HIGH"
-        else:                      result.confidence = "\U0001f539 BASE"
-
-        result.reasons = result.reasons[:6]
-
-        _tick = "v"
-        _dash = "-"
-        print(f"  [*]  {sym} {result.direction} score={result.score:.1f} "
-              f"{session_name}({session_mult}x) "
-              f"sweep={_tick if sweep_bonus else _dash} "
-              f"ob={_tick if ob_bonus else _dash} "
-              f"fvg={_tick if fvg_used else _dash}")
-        return result
-
-    except Exception as e:
-        print(f"  \u26a0  {sym} analysis error: {type(e).__name__}: {e}")
-        return None
-
-
-
-# ══════════════════════════════════════════════════════
-#  POSITION SIZING ENGINE
-# ══════════════════════════════════════════════════════
-def vol_regime(atr_pct: float) -> str:
-    if atr_pct < 1.0:  return "LOW"
-    if atr_pct < 3.0:  return "NORM"
-    return "HIGH"
-
-def calc_position(sig) -> dict:
-    tier_label, risk_mult = "\U0001f539 BASE", 1.0
-    lev_low, lev_norm, lev_high = 8, 5, 3
-    for min_score, rm, ll, ln, lh, label in SIGNAL_TIERS:
-        if sig.score >= min_score:
-            tier_label, risk_mult = label, rm
-            lev_low, lev_norm, lev_high = ll, ln, lh
-            break
-    price   = sig.price if sig.price > 0 else 1.0
-    atr     = sig.atr   if sig.atr   > 0 else price * 0.015
-    atr_pct = (atr / price) * 100
-    regime  = vol_regime(atr_pct)
-    lev_map = {"LOW": lev_low, "NORM": lev_norm, "HIGH": lev_high}
-    leverage = min(lev_map[regime], MAX_LEVERAGE)
-    risk_usd = min(ACCOUNT_SIZE * RISK_PER_TRADE * risk_mult, ACCOUNT_SIZE * 0.025)
-    sl_frac  = (atr_pct / 100) * SL_MULT
-    notional = min(risk_usd / sl_frac if sl_frac > 0 else 0, ACCOUNT_SIZE * leverage)
-    margin   = notional / leverage if leverage > 0 else 0
-    return {
-        "tier":          tier_label,
-        "regime":        regime,
-        "leverage":      leverage,
-        "notional":      round(notional, 2),
-        "margin_usd":    round(margin, 2),
-        "risk_usd":      round(risk_usd, 2),
-        "risk_pct":      round(risk_usd / ACCOUNT_SIZE * 100, 2),
-        "atr_pct":       round(atr_pct, 3),
-        "sl_pct":        round(sl_frac * 100, 2),
-        "tp1_close_usd": round(notional * TP1_CLOSE_PCT),
-        "tp2_close_usd": round(notional * TP2_CLOSE_PCT),
-        "tp3_close_usd": round(notional * TP3_CLOSE_PCT),
-    }
-
-
-# ══════════════════════════════════════════════════════
-#  MESSAGE FORMATTING
-# ══════════════════════════════════════════════════════
-def fmt_price(p: float) -> str:
-    if p >= 1000:  return f"${p:,.2f}"
-    if p >= 1:     return f"${p:.4f}"
-    if p >= 0.01:  return f"${p:.5f}"
-    return f"${p:.8f}"
-
-def format_signal_msg(s, rank: int, total: int) -> str:
-    """Compact one-liner signal — bot handles the rest."""
-    arrow = "📈" if s.direction == "LONG" else "📉"
-    conf  = getattr(s, "confidence", "")
-    sess  = getattr(s, "session", "")
-    regime = getattr(s, "regime", "")
-    regime_icon = "📈" if regime == "TRENDING" else ("⚡" if regime == "VOLATILE" else "↔️")
-    sl_pct   = abs(s.entry - s.sl)  / s.entry * 100
-    tp2_pct  = abs(s.entry - s.tp2) / s.entry * 100
-    rank_str = f" #{rank}/{total}" if total > 1 else ""
-    # Show top 3 reasons (skip Regime line)
-    top_reasons = [r for r in (s.reasons or []) if not r.startswith("Regime")][:3]
-    reasons_str = "  ·  ".join(top_reasons) if top_reasons else ""
-    ml_str = ""
-    _prob  = getattr(s, "_ml_prob", -1.0)
-    if _prob >= 0:
-        bar = "█" * int(_prob * 10) + "░" * (10 - int(_prob * 10))
-        ml_str = f"\n🧠 ML: <b>{_prob:.0%}</b> win-prob  {bar}"
-
-    return (
-        f"{arrow} <b>{s.direction} {s.symbol}</b> {conf}{rank_str}\n"
-        f"Score <b>{s.score:.1f}</b> · R/R <b>{s.rr:.1f}×</b> · {regime_icon} {regime}\n"
-        f"Entry <b>{fmt_price(s.entry)}</b>\n"
-        f"🛑 SL {fmt_price(s.sl)} (-{sl_pct:.1f}%)\n"
-        f"🎯 TP1 {fmt_price(s.tp1)} · TP2 {fmt_price(s.tp2)} (+{tp2_pct:.1f}%)"
-        f"{ml_str}\n"
-        f"<i>{reasons_str}</i>"
-    )
-
-
-# ══════════════════════════════════════════════════════
-#  MARKET REGIME DETECTOR
-#  Trending  → ADX > 25 on BTC daily → full TP3, normal leverage
-#  Ranging   → ADX < 20 on BTC daily → TP2 as final target, lower leverage
-#  Volatile  → ATR spike > 2x normal → reduce size, tighter SL
-#  Updated every hour alongside HTF bias
-# ══════════════════════════════════════════════════════
-
-_regime_cache = {"regime": "RANGING", "adx": 0.0, "atr_mult": 1.0,
-                 "ts": 0.0, "reason": "initialising"}
-_REGIME_TTL   = 3600
-
-def get_market_regime() -> tuple:
-    """
-    Returns (regime, adx, atr_multiplier, reason)
-    regime: "TRENDING" | "RANGING" | "VOLATILE"
-    """
-    global _regime_cache
-    if time.time() - _regime_cache["ts"] < _REGIME_TTL:
-        return (_regime_cache["regime"], _regime_cache["adx"],
-                _regime_cache["atr_mult"], _regime_cache["reason"])
-    try:
-        df = fetch_ohlcv("BTC/USDT", "1d", 50)
-        if df is None or len(df) < 30:
-            return "RANGING", 0.0, 1.0, "insufficient data"
-
-        df = enrich(df)
-
-        # ADX from last candle
-        adx   = float(df.iloc[-1].get("adx", 0) or 0)
-
-        # ATR ratio: current ATR vs 20-day average ATR
-        atrs  = df["atr"].dropna().tail(20)
-        avg_atr = float(atrs.mean()) if len(atrs) > 5 else 0
-        cur_atr = float(df.iloc[-1].get("atr", avg_atr) or avg_atr)
-        atr_mult = cur_atr / avg_atr if avg_atr > 0 else 1.0
-
-        # Classify regime
-        if atr_mult > 2.0:
-            regime = "VOLATILE"
-            reason = f"ATR spike {atr_mult:.1f}x normal — reducing size"
-        elif adx > 25:
-            regime = "TRENDING"
-            reason = f"ADX={adx:.0f} strong trend — full TP3 active"
-        else:
-            regime = "RANGING"
-            reason = f"ADX={adx:.0f} choppy — TP2 is final target"
-
-        _regime_cache = {"regime": regime, "adx": adx,
-                         "atr_mult": atr_mult, "ts": time.time(),
-                         "reason": reason}
-        print(f"  [REGIME] {regime} — {reason}")
-        return regime, adx, atr_mult, reason
-
-    except Exception as e:
-        print(f"  [REGIME] Error: {e}")
-        return "RANGING", 0.0, 1.0, str(e)
-
-
-# ══════════════════════════════════════════════════════
-#  HTF BIAS — Daily trend filter (Craig's #1 edge)
-#  Only trade in the direction the market is trending
-# ══════════════════════════════════════════════════════
-
-_htf_bias_cache     = {"bias": "NEUTRAL", "ts": 0.0, "reason": ""}
-_HTF_BIAS_TTL       = 3600   # re-check every hour
-
-def get_htf_bias() -> tuple[str, str]:
-    """
-    Returns (bias, reason) where bias is LONG / SHORT / NEUTRAL.
-    
-    Uses BTC daily candles to determine macro trend:
-    - Price > EMA50(1d) AND EMA50 > EMA200(1d) → LONG bias
-    - Price < EMA50(1d) AND EMA50 < EMA200(1d) → SHORT bias
-    - Mixed                                     → NEUTRAL (trade both)
-    
-    Cached for 1 hour — only one BTC daily fetch per hour.
-    """
-    global _htf_bias_cache
-    if time.time() - _htf_bias_cache["ts"] < _HTF_BIAS_TTL:
-        return _htf_bias_cache["bias"], _htf_bias_cache["reason"]
-
-    try:
-        df = fetch_ohlcv("BTC/USDT", "1d", 220)
-        if df is None or len(df) < 200:
-            return "NEUTRAL", "insufficient BTC data"
-
-        df = enrich(df)
-        last  = df.iloc[-1]
-        price = float(last["Close"])
-        e50   = float(last.get("ema50",  0))
-        e200  = float(last.get("ema200", 0))
-
-        if e50 <= 0 or e200 <= 0:
-            return "NEUTRAL", "EMA not ready"
-
-        # Strong uptrend: price AND ema50 both above ema200
-        if price > e50 and e50 > e200:
-            bias   = "LONG"
-            reason = f"BTC: price>${_fmt_p(price)} > EMA50>${_fmt_p(e50)} > EMA200${_fmt_p(e200)}"
-        # Strong downtrend: price AND ema50 both below ema200
-        elif price < e50 and e50 < e200:
-            bias   = "SHORT"
-            reason = f"BTC: price${_fmt_p(price)} < EMA50${_fmt_p(e50)} < EMA200${_fmt_p(e200)}"
-        # Mixed — trade both directions
-        else:
-            bias   = "NEUTRAL"
-            reason = f"BTC mixed: price${_fmt_p(price)} E50${_fmt_p(e50)} E200${_fmt_p(e200)}"
-
-        _htf_bias_cache = {"bias": bias, "ts": time.time(), "reason": reason}
-        print(f"  [BIAS] {bias} — {reason}")
-        return bias, reason
-
-    except Exception as e:
-        print(f"  [BIAS] Error: {e}")
-        return "NEUTRAL", str(e)
-
-def _fmt_p(p: float) -> str:
-    if p >= 1000: return f"${p:,.0f}"
-    if p >= 1:    return f"${p:.2f}"
-    return f"${p:.4f}"
-
-
-class Scanner:
+# ══════════════════════════════════════════════════════════════════════
+#  EXECUTOR
+# ══════════════════════════════════════════════════════════════════════
+class TradeExecutor:
     def __init__(self):
-        self.universe:       list[tuple]      = []
-        self.alert_history:  dict[str, float] = {}
-        self.last_refresh:   float            = 0
-        self.last_heartbeat: float            = 0
-        self.last_news_warn:     float = 0   # last warn message sent
-        self.last_news_blackout: float = 0   # last blackout message sent
-        self.news_event_key:     str   = ''  # which event we last warned about
-        self.cycle:          int              = 0
-        self.stats = {"scanned": 0, "filtered": 0, "signals": 0, "alerts_sent": 0}
+        self.client        = BitgetClient()
+        self.tracker       = DailyTracker()
+        self.active_trades: dict = {}   # symbol -> ActiveTrade
+        self._lock         = threading.Lock()
+        self._monitor_thread = None
+        self._running      = False
+        # Sync with actual Bitget positions on startup
+        self._sync_from_bitget()
+        # Start monitor
+        self._running = True
+        self._monitor_thread = threading.Thread(
+            target=self._monitor_loop, daemon=True, name="PositionMonitor")
+        self._monitor_thread.start()
 
-    # ── symbol list ──────────────────────────────
-    def _refresh_universe(self):
+    def _sync_from_bitget(self):
+        """On startup, rebuild active_trades from actual Bitget open positions."""
+        if not BITGET_API_KEY:
+            return
         try:
-            self.universe    = load_top_symbols(TOP_N_COINS)
-            self.last_refresh = time.time()
-        except Exception as e:
-            print(f"Universe refresh error: {e}")
-
-    def _maybe_refresh_universe(self):
-        if not self.universe or (time.time() - self.last_refresh) > SYMBOL_REFRESH:
-            self._refresh_universe()
-        else:
-            # Still update tickers in-place (cheap — uses cache)
-            tickers = get_all_tickers()
-            self.universe = [
-                (sym, tickers.get(sym, t)) for sym, t in self.universe
-            ]
-
-    # ── dedup ────────────────────────────────────
-    def _is_dup(self, sym: str, direction: str, score: float = 0.0) -> bool:
-        key       = f"{sym}:{direction}"
-        last_ts   = self.alert_history.get(key, 0)
-        last_score= self.alert_history.get(f"{key}:score", 0)
-        in_cooldown = (time.time() - last_ts) < ALERT_COOLDOWN
-        if not in_cooldown:
-            return False
-        # Allow through if new score is significantly higher than last alert
-        if score >= last_score + 1.5:
-            return False  # upgrade — always take a much better signal
-        return True
-
-    def _mark(self, sym: str, direction: str, score: float = 0.0):
-        key = f"{sym}:{direction}"
-        self.alert_history[key]              = time.time()
-        self.alert_history[f"{key}:score"] = score
-
-    # ── heartbeat ────────────────────────────────
-    def _heartbeat(self):
-        ts  = datetime.now(timezone.utc).strftime("%H:%M UTC")
-        # Use per-cycle stats (reset after each heartbeat to avoid huge numbers)
-        pf  = self.stats["filtered"]
-        sc  = self.stats["scanned"]
-        pct = f"{pf/sc*100:.0f}%" if sc else "—"
-        halted, halt_r = guard.is_halted()
-        open_risk  = guard.open_risk_pct()
-        open_count = len(_trade_executor.active_trades) if _EXECUTOR_AVAILABLE and _trade_executor else 0
-        news_state, _ = guard.news_status()
-        halt_str  = f"\n🚨 HALTED: {halt_r}" if halted else ""
-        news_str  = f"\n⏰ News {news_state.upper()}" if news_state != "clear" else ""
-        # ML stats
-        ml_str = ""
-        if _ML_AVAILABLE and _ml_model and _ml_model.ready:
-            ml_str = f"\n🧠 ML: v{_ml_model.version} ready"
-        elif _ML_AVAILABLE:
-            try:
-                from ml_data_store import get_stats as _ml_stats
-                _s = _ml_stats()
-                _need = max(0, 60 - (_s.get("total",0) - _s.get("open",0)))
-                ml_str = f"\n🧠 ML: collecting data ({_need} more trades needed)"
-            except Exception:
-                ml_str = "\n🧠 ML: initialising"
-
-        msg = (
-            f"\U0001f493 <b>Scanner Heartbeat</b>  [{ts}]\n"
-            f"Universe: {len(self.universe)} coins · Cycle #{self.cycle}\n"
-            f"Filtered: {pct} ({pf}/{sc})\n"
-            f"Signals: {self.stats['signals']}  Alerts: {self.stats['alerts_sent']}\n"
-            f"Open positions: <b>{open_count}</b> / {MAX_OPEN_POSITIONS} · Risk: <b>{open_risk:.1f}%</b> / {MAX_OPEN_RISK_PCT*100:.0f}%\n"
-            f"Daily P&L: {guard.daily_pnl_pct:+.1f}% / -{DAILY_LOSS_LIMIT*100:.0f}% limit"
-            f"{ml_str}{halt_str}{news_str}"
-        )
-        send_telegram(msg, silent=True)
-        self.last_heartbeat = time.time()
-        # Reset cumulative stats after each heartbeat
-        self.stats = {"scanned": 0, "filtered": 0, "signals": 0, "alerts_sent": 0}
-
-    # ── one full cycle ────────────────────────────
-    def run_cycle(self):
-        self.cycle += 1
-        self._maybe_refresh_universe()
-
-        universe = list(self.universe)   # snapshot for this cycle
-        t0       = time.time()
-        signals  = []
-        scanned  = 0
-        filtered = 0
-
-        # Concurrent analysis across all qualifying coins
-        # Debug: count how many pass pre_filter
-        _pf_pass = sum(1 for _, t in universe if pre_filter(t)[0])
-        if _pf_pass == 0 and len(universe) > 0:
-            print(f"  ⚠️  ALL {len(universe)} coins blocked by pre_filter")
-            # Show why first 3 fail
-            for sym, t in universe[:3]:
-                _, reason = pre_filter(t)
-                print(f"     {sym}: {reason}")
-        else:
-            print(f"  ✅  {_pf_pass}/{len(universe)} coins pass pre_filter")
-
-        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-            futures = {
-                pool.submit(analyse_one, sym, ticker): sym
-                for sym, ticker in universe
-            }
-            for fut in as_completed(futures):
-                sym = futures[fut]
-                scanned += 1
-                try:
-                    result = fut.result()
-                    if result is None:
-                        filtered += 1
-                    else:
-                        signals.append(result)
-                except Exception as e:
-                    filtered += 1
-                    print(f"  ⚠  {sym} future error: {e}")
-
-        elapsed = time.time() - t0
-
-        # Update stats
-        self.stats["scanned"]  += scanned
-        self.stats["filtered"] += filtered
-        self.stats["signals"]  += len(signals)
-
-        # ML probability ranking — replaces pure score ranking
-        # If model ready: rank by P(win_tp2+), else rank by score
-        if _ML_AVAILABLE and _ml_model and _ml_model.ready:
-            probs = _ml_model.predict_batch(signals)
-            for sig, prob in zip(signals, probs):
-                sig._ml_prob = prob   # attach for later recording
-            # Sort by ML probability — this is the key improvement
-            signals.sort(key=lambda s: getattr(s, "_ml_prob", -1.0), reverse=True)
-            if signals:
-                top_prob = getattr(signals[0], "_ml_prob", -1)
-                print(f"  [ML] Ranked {len(signals)} signals by win-prob. "
-                      f"Top: {signals[0].symbol} p={top_prob:.2f}")
-        else:
-            # Fallback: score-based ranking
-            signals.sort(key=lambda s: s.score, reverse=True)
-
-        # Deduplicate and send
-        new_alerts = [s for s in signals if not self._is_dup(s.symbol, s.direction, s.score)]
-        self.stats["alerts_sent"] += len(new_alerts)
-        if signals and not new_alerts:
-            print(f"  [DUP] All {len(signals)} signals filtered as duplicates")
-
-        # Console summary
-        passed = scanned - filtered
-        print(
-            f"  Cycle #{self.cycle}: {scanned} coins | "
-            f"{passed} passed filter | "
-            f"{len(signals)} signals | "
-            f"{len(new_alerts)} new alerts | "
-            f"{elapsed:.1f}s"
-        )
-
-        # ── Guard checks before sending signals ──────────────
-
-        # Guard 1: Daily loss limit
-        halted, halt_reason = guard.is_halted()
-        if halted:
-            print(f"  🚨 HALTED: {halt_reason} — suppressing all signals")
-            if time.time() - self.last_heartbeat > HEARTBEAT_EVERY:
-                self._heartbeat()
-            return
-
-        # Guard 2: News blackout / warning — send ONCE, then stay silent
-        news_state, news_msg = guard.news_status()
-
-        # Extract a unique key for the current event (label + hour)
-        # so the same event doesn't re-alert across cycles
-        now_utc  = datetime.now(timezone.utc)
-        event_key = f"{now_utc.strftime('%Y-%m-%d-%H')}-{news_state}"
-
-        if news_state == "blackout":
-            # Only send the blackout message once per event window
-            if self.news_event_key != event_key:
-                send_telegram(news_msg)
-                self.news_event_key    = event_key
-                self.last_news_blackout = time.time()
-                print(f"  🚫 NEWS BLACKOUT sent — suppressing signals silently until clear")
+            positions = self.client.get_positions()
+            for p in positions:
+                sym_raw   = p.get("symbol", "")
+                base      = sym_raw.replace("USDT", "")
+                sym_norm  = f"{base}/USDT"
+                hold_side = p.get("holdSide", "long")
+                direction = "LONG" if hold_side == "long" else "SHORT"
+                size      = float(p.get("total", 0))
+                entry     = float(p.get("averageOpenPrice") or p.get("openPriceAvg") or 0)
+                if size > 0 and sym_norm not in self.active_trades:
+                    # Try to read existing TP/SL orders from Bitget
+                    rec_sl, rec_tp1, rec_tp2 = 0.0, 0.0, 0.0
+                    try:
+                        orders = self.client._request("GET",
+                            "/api/v2/mix/order/orders-plan-pending",
+                            params={"symbol": p.get("symbol",""),
+                                    "productType": PRODUCT_TYPE})
+                        if isinstance(orders, list):
+                            for o in orders:
+                                ptype = o.get("planType","")
+                                tprice = float(o.get("triggerPrice", 0) or 0)
+                                if ptype == "loss_plan" and tprice > 0:
+                                    rec_sl = tprice
+                                elif ptype == "profit_plan" and tprice > 0:
+                                    if rec_tp1 == 0:
+                                        rec_tp1 = tprice
+                                    else:
+                                        rec_tp2 = tprice
+                    except Exception:
+                        pass
+                    # Estimate TP2 from ATR if not found (1.5x SL distance from entry)
+                    if rec_tp1 == 0 and rec_sl > 0 and entry > 0:
+                        sl_dist = abs(entry - rec_sl)
+                        if direction == "LONG":
+                            rec_tp1 = round(entry + sl_dist * (TP1_MULT / SL_MULT), 8)
+                            rec_tp2 = round(entry + sl_dist * (TP2_MULT / SL_MULT), 8)
+                        else:
+                            rec_tp1 = round(entry - sl_dist * (TP1_MULT / SL_MULT), 8)
+                            rec_tp2 = round(entry - sl_dist * (TP2_MULT / SL_MULT), 8)
+                    trade = ActiveTrade(
+                        symbol=sym_norm, direction=direction, entry_price=entry,
+                        size_total=size, sl=rec_sl, tp1=rec_tp1, tp2=rec_tp2,
+                        tp3=0.0,
+                        leverage=int(p.get("leverage", 10)), risk_usd=0.0,
+                        score=0.0, session="RECOVERED", confidence="recovered",
+                        entry_equity=self.client.get_total_equity(),
+                    )
+                    self.active_trades[sym_norm] = trade
+                    EXECUTOR_OPEN_SYMBOLS.add(sym_norm)
+                    print(f"  [SYNC] Recovered: {sym_norm} {direction} size={size}")
+            if positions:
+                print(f"  [SYNC] Recovered {len(positions)} position(s) from Bitget")
             else:
-                print(f"  🚫 NEWS BLACKOUT active (silent)")
-            if time.time() - self.last_heartbeat > HEARTBEAT_EVERY:
-                self._heartbeat()
-            return
-        elif news_state == "warn":
-            # Only send the warning once per event window
-            if self.news_event_key != event_key:
-                send_telegram(news_msg)
-                self.news_event_key = event_key
-                self.last_news_warn = time.time()
-                print(f"  ⏰ News warning sent once — will not repeat until new event")
-        elif news_state == "clear" and "blackout" in self.news_event_key:
-            # Event has passed — reset and notify once that trading resumes
-            send_telegram(
-                "✅ <b>News window cleared</b>\n"
-                "Signal scanning resumed."
-            )
-            self.news_event_key = ""
-            print(f"  ✅ News window cleared — signals resuming")
+                print(f"  [SYNC] No open positions on Bitget — starting clean")
+        except Exception as e:
+            print(f"  [SYNC] Startup sync error: {e}")
 
-        # Guard 3: Open risk check
-        # Sync guard with ACTUAL Bitget positions (source of truth)
-        if _EXECUTOR_AVAILABLE and _trade_executor is not None:
-            import os as _os4
-            if _os4.getenv("BITGET_API_KEY"):
+    def on_signal(self, sig) -> bool:
+        with self._lock:
+            if len(self.active_trades) >= MAX_OPEN_POSITIONS:
+                print(f"  [EX] Skipping {sig.symbol} — max {MAX_OPEN_POSITIONS} positions")
+                tg(f"⏭ {sig.symbol} skipped — max positions open")
+                return False
+            if any(t.symbol == sig.symbol for t in self.active_trades.values()):
+                print(f"  [EX] Skipping {sig.symbol} — already have position")
+                return False
+            equity = self._get_equity()
+            self.tracker.reset_if_new_day(equity)
+            halted, reason = self.tracker.is_halted()
+            if halted:
+                tg(f"🚨 <b>DAILY LOSS LIMIT</b>\nSkipping {sig.symbol}: {reason}")
+                return False
+            if not BITGET_API_KEY:
+                print("  [EX] No Bitget credentials — signal only mode")
+                tg(f"⚠️ No API key — {sig.symbol} signal only, no execution")
+                return False
+        return self._open_trade(sig)
+
+    def _open_trade(self, sig) -> bool:
+        symbol    = sig.symbol
+        direction = sig.direction
+        entry     = sig.entry
+        sl        = sig.sl
+        tp1       = sig.tp1
+        tp2       = sig.tp2
+        tp3       = sig.tp3
+        print(f"  [EX] _open_trade called: {symbol} {direction}")
+        try:
+            # Sizing
+            balance  = self.client.get_total_equity()
+            avail    = self.client.get_balance()
+            if balance < 5:
+                tg(f"⚠️ Insufficient equity: ${balance:.2f}")
+                return False
+            if avail < 2:
+                tg(f"⚠️ Insufficient available margin: ${avail:.2f}")
+                return False
+
+            score     = getattr(sig, "score", 5.5)
+            regime    = getattr(sig, "regime", "RANGING")
+            conv_risk = 0.01
+            if regime == "VOLATILE":
+                conv_risk = 0.005
+            risk_usd  = balance * conv_risk
+
+            sl_dist   = abs(entry - sl) / entry
+            if sl_dist <= 0:
+                return False
+
+            max_margin   = balance * 0.03
+            atr_pct      = (sig.atr / entry * 100) if sig.entry > 0 else 2.0
+            leverage     = _calc_leverage(score, atr_pct)
+            leverage     = min(leverage, MAX_LEVERAGE)
+            max_notional = max_margin * leverage
+            notional     = min(risk_usd / sl_dist, max_notional)
+            notional     = max(notional, 5.5)
+
+            sym_info       = self.client.get_symbol_info(symbol)
+            price_place    = int(sym_info.get("pricePlace", 4))
+            vol_place      = int(sym_info.get("volumePlace", 0))
+            min_size       = float(sym_info.get("minTradeNum", 0.001))
+            qty            = max(round(notional / entry, vol_place), min_size)
+
+            print(f"  [EX] {direction} {symbol} qty={qty} notional=${qty*entry:.2f} lev={leverage}x")
+
+            # ── Funding rate check ──────────────────────────────────
+            # Skip or reduce size if funding is too expensive
+            funding_rate = self.client.get_funding_rate(symbol)
+            funding_cost_24h = abs(funding_rate) * 3  # 3 payments per 24h
+            if funding_cost_24h > 0.003:  # >0.3% daily funding cost
+                # Reduce risk by 50% if funding is expensive
+                risk_usd *= 0.5
+                notional  = min(risk_usd / sl_dist, max_notional)
+                notional  = max(notional, 5.5)
+                qty       = max(round(notional / entry, vol_place), min_size)
+                print(f"  [EX] High funding ({funding_rate*100:.3f}%) — size halved")
+            elif funding_cost_24h > 0.005:  # >0.5% daily — skip entirely
+                tg(f"⚠️ {symbol} skipped — funding rate {funding_rate*100:.3f}% too high")
+                return False
+
+            # Step 1: Set leverage
+            hold_side = "long" if direction == "LONG" else "short"
+            self.client.set_margin_mode(symbol)
+            self.client.set_leverage(symbol, leverage, hold_side)
+            time.sleep(0.3)
+
+            # Step 2: Market order entry — clean and immediate
+            entry_side = "buy" if direction == "LONG" else "sell"
+            oid        = _client_oid("entry")
+            order      = self.client.place_market_order(
+                symbol, entry_side, qty, client_oid=oid)
+            order_id   = order.get("orderId", "") if order else ""
+            time.sleep(1.0)
+            actual_price = self._get_fill_price(symbol, order_id) or entry
+            print(f"  [EX] Market entry filled at {actual_price}")
+
+            # Read actual leverage from Bitget account settings (more reliable than position)
+            try:
+                lev_data = self.client._request(
+                    "GET", "/api/v2/mix/account/account",
+                    params={"symbol": _bg_symbol(symbol),
+                            "productType": PRODUCT_TYPE,
+                            "marginCoin": MARGIN_COIN})
+                bitget_lev = int(lev_data.get("crossedMaxAvailableMargin") and
+                                  lev_data.get("leverage") or
+                                  lev_data.get("fixedLongLeverage") or
+                                  lev_data.get("fixedShortLeverage") or leverage)
+                # Simpler: just read from position after small delay
+                time.sleep(0.5)
+                pos_info = self.client.get_position(symbol)
+                if pos_info:
+                    raw_lev = (pos_info.get("leverage") or
+                               pos_info.get("info", {}).get("leverage") or
+                               str(leverage))
+                    pos_lev = int(float(str(raw_lev)))
+                    if pos_lev > 0 and pos_lev != leverage:
+                        print(f"  [EX] Leverage: requested {leverage}x, "
+                              f"Bitget opened at {pos_lev}x")
+                        leverage = pos_lev
+            except Exception as _lev_e:
+                print(f"  [EX] Leverage readback error: {_lev_e}")
+
+            # Step 3: SL — retry 3x, close if all fail
+            sl_order_id = ""
+            sl_placed   = False
+            for _attempt in range(3):
                 try:
-                    # Get symbols actually open on Bitget via ccxt
-                    # ccxt returns: symbol="XRP/USDT:USDT", contracts=8.0
-                    raw_positions = _trade_executor.client.get_positions()
-                    open_on_bitget = set()
-                    for p in raw_positions:
-                        # ccxt field is "contracts" not "total"
-                        qty = float(p.get("contracts") or p.get("contractSize") or 0)
-                        if qty > 0:
-                            # ccxt symbol: "XRP/USDT:USDT" -> normalize to "XRP/USDT"
-                            sym_raw = p.get("symbol", "")
-                            sym_norm = sym_raw.split(":")[0]  # "XRP/USDT"
-                            open_on_bitget.add(sym_norm)
-
-
-                    # Clear guard entries not on Bitget
-                    for s in list(guard.open_trades.keys()):
-                        if s not in open_on_bitget:
-                            guard.remove_trade(s)
-                            print(f"  [SYNC] Cleared: {s}")
-
-                    # If Bitget has no positions, clear everything
-                    if not open_on_bitget:
-                        guard.open_trades.clear()
-
-                except Exception as _sync_e:
-                    print(f"  [SYNC] Error: {_sync_e}")
-
-        over_risk, risk_msg = guard.check_open_risk()
-        if over_risk:
-            print(f"  ⚠️  Max open risk reached — suppressing new signals")
-            # Send warning ONCE only — tracked by flag
-            if not getattr(self, '_risk_warned', False):
-                send_telegram(risk_msg)
-                self._risk_warned = True
-            if time.time() - self.last_heartbeat > HEARTBEAT_EVERY:
-                self._heartbeat()
-            return
-        else:
-            # Reset flag when risk clears
-            self._risk_warned = False
-
-        # ── Execute best signals up to MAX_OPEN_POSITIONS ──────
-        # Full universe scanned, ranked by score/ML prob
-        # Execute up to MAX_OPEN_POSITIONS per cycle — executor enforces the cap
-        MAX_TRADES_PER_CYCLE = MAX_OPEN_POSITIONS  # up to 5 per cycle
-        executed_this_cycle  = 0
-
-        if new_alerts:
-            scores = ', '.join(f"{s.symbol}({s.score:.1f})" for s in new_alerts[:5])
-            print(f"  [RANK] {len(new_alerts)} signals — top: {scores}")
-
-        for i, sig in enumerate(new_alerts, 1):
-            if executed_this_cycle >= MAX_TRADES_PER_CYCLE:
-                print(f"  [RANK] Max {MAX_TRADES_PER_CYCLE} trades per cycle reached — skipping remaining")
-                break
-            pos = calc_position(sig)
-            base = sig.symbol.split("/")[0]
-
-            # Guard 4: Per-signal — check adding this trade won't breach open risk
-            projected_risk = guard.open_risk_pct() + pos["risk_pct"]
-            if projected_risk > MAX_OPEN_RISK_PCT * 100 * 1.5:
-                print(f"  ⚠️  {sig.symbol} skipped — would breach open risk cap")
-                continue
-
-            # Guard 5: Correlation filter — max 1 per correlated group
-            open_bases = {s.split("/")[0] for s in guard.open_trades.keys()}
-            corr_blocked = False
-            for grp in CORR_GROUPS:
-                if base in grp and grp & open_bases:
-                    already = grp & open_bases
-                    print(f"  ⚠️  {sig.symbol} skipped — correlated with open {already}")
-                    corr_blocked = True
-                    break
-            if corr_blocked:
-                continue
-            send_telegram(format_signal_msg(sig, i, len(new_alerts[:MAX_TRADES_PER_CYCLE])))
-            self._mark(sig.symbol, sig.direction, sig.score)
-            # Record to ML data store for future training
-            if _ML_AVAILABLE:
+                    sl_oid    = _client_oid("sl")
+                    sl_order  = self.client.place_sl_order(symbol, qty, sl, hold_side, client_oid=sl_oid)
+                    sl_order_id = sl_order.get("orderId", "") if sl_order else ""
+                    if sl_order_id:
+                        sl_placed = True
+                        print(f"  [EX] SL placed: {sl_order_id}")
+                        break
+                except Exception as _e:
+                    print(f"  [EX] SL attempt {_attempt+1} failed: {_e}")
+                    time.sleep(0.5)
+            if not sl_placed:
                 try:
-                    _ml_prob = getattr(sig, "_ml_prob", -1.0)
-                    _ml_ver  = _ml_model.version if _ml_model else "none"
-                    _trade_id = ml_record_signal(sig, ml_prob=_ml_prob,
-                                                  ml_version=_ml_ver)
-                    sig._db_id = _trade_id  # pass to executor
-                except Exception as _ml_e:
-                    print(f"  [ML] Record error: {_ml_e}")
-            # Auto-execute on Bitget if credentials configured
-            if _EXECUTOR_AVAILABLE and _trade_executor is not None:
-                try:
-                    print(f"  [EX] Calling on_signal for {sig.symbol}")
-                    sig._db_id = getattr(sig, "_db_id", None)
-                    _executed = _trade_executor.on_signal(sig)
-                    if _executed:
-                        print(f"  [EX] Trade auto-executed: {sig.symbol}")
-                        executed_this_cycle += 1
-                    else:
-                        print(f"  [EX] Trade skipped: {sig.symbol}")
-                        send_telegram(f"⏭ {sig.symbol} skipped — check Railway logs")
-                except Exception as _ex:
-                    print(f"  [EX] Executor error: {_ex}")
-                    send_telegram(f"⚠️ Executor error on {sig.symbol}:\n{_ex}")
-            # Register as open trade (auto-expires after 48h via cleanup)
-            guard.add_trade(sig.symbol, RISK_PER_TRADE * 100, sig.direction)  # 1% per trade
-            pass  # no inter-signal delay
-
-        # Auto-cleanup stale open trades (>48h)
-        stale = [sym for sym, t in guard.open_trades.items()
-                 if time.time() - t["ts"] > 172800]
-        for sym in stale:
-            guard.remove_trade(sym)
-
-        # Heartbeat
-        if time.time() - self.last_heartbeat > HEARTBEAT_EVERY:
-            self._heartbeat()
-
-    # ── main loop ────────────────────────────────
-    def run(self):
-        # Get wallet balance for startup message if executor is live
-        _wallet_str = ""
-        if _EXECUTOR_AVAILABLE and _trade_executor is not None:
-            import os as _os3
-            if _os3.getenv("BITGET_API_KEY"):
-                try:
-                    _eq = _trade_executor.client.get_total_equity()
-                    _wallet_str = f"\n\n💼 <b>Wallet: ${_eq:,.2f} USDT</b>"
+                    self.client.close_position(symbol, hold_side)
                 except Exception:
-                    _wallet_str = "\n\n💼 Wallet: connecting..."
+                    pass
+                tg(f"🚨 <b>TRADE CLOSED — SL could not be placed</b>\n{symbol} closed to protect capital.")
+                return False
 
-        send_telegram(
-            f"🚀 <b>Volatility Harvester LIVE</b>"
-            f"{_wallet_str}\n\n"
-            f"📡 Universe: top {TOP_N_COINS} coins · ${MIN_VOLUME_USD/1e6:.0f}M+ volume\n"
-            f"⚡ Threads: {WORKERS}  ·  Step: ~2s\n"
-            f"🎯 Signal gate: score ≥{MIN_SCORE}/10 · R/R ≥{MIN_RR}×\n"
-            f"🛡️ Risk: {RISK_PER_TRADE*100:.0f}%/trade · Daily stop: {DAILY_LOSS_LIMIT*100:.0f}%\n"
-            f"🕐 Alert cooldown: {ALERT_COOLDOWN//3600}h per coin\n\n"
-            f"{'🤖 Auto-execution: ENABLED (Bitget)' if _wallet_str else '📊 Signal-only mode'}"
+            # Step 4: Native Bitget Trailing Stop
+            # Activates when price hits TP1, then trails from peak
+            # Bitget manages the exit — no partial close polling needed
+            tp1_order_id = ""
+            tp2_order_id = ""
+            try:
+                sym_info_t   = self.client.get_symbol_info(symbol)
+                price_place_t= int(sym_info_t.get("pricePlace", 4))
+                vol_place_t  = int(sym_info_t.get("volumePlace", 2))
+                atr_pct_t    = (getattr(sig, "atr", 0) / actual_price * 100) if actual_price > 0 else 2.0
+                # callback_pct as percentage string e.g. "1.5" for 1.5%
+                callback_pct = round(max(1.0, min(3.0, atr_pct_t * 0.6)), 1)
+                trail_body = {
+                    "symbol":        _bg_symbol(symbol),
+                    "productType":   PRODUCT_TYPE,
+                    "marginCoin":    MARGIN_COIN,
+                    "planType":      "moving_plan",
+                    "triggerPrice":  f"{tp1:.{price_place_t}f}",
+                    "triggerType":   "mark_price",
+                    "callbackRatio": str(callback_pct),  # e.g. "1.5" not "0.0150"
+                    "holdSide":      hold_side,
+                    "size":          f"{qty:.{vol_place_t}f}",
+                }
+                result = self.client._request("POST", "/api/v2/mix/order/place-tpsl-order",
+                                     body=trail_body)
+                print(f"  [EX] Trailing stop response: {result}")
+                print(f"  [EX] ✅ Trailing stop: activates @ {_fp(tp1)}, "
+                      f"callback {callback_pct}%")
+            except Exception as _te:
+                print(f"  [EX] ⚠️ Trailing stop FAILED: {_te}")
+                print(f"  [EX] Trail body was: {trail_body}")
+
+            # Record trade
+            trade = ActiveTrade(
+                symbol=symbol, direction=direction, entry_price=actual_price,
+                size_total=qty, sl=sl, tp1=tp1, tp2=tp2, tp3=tp3,
+                leverage=leverage, risk_usd=risk_usd, score=score,
+                session=getattr(sig, "session", ""),
+                confidence=getattr(sig, "confidence", ""),
+                sl_order_id=sl_order_id, tp2_order_id=tp2_order_id,
+                entry_equity=self.client.get_total_equity(),
+            )
+            with self._lock:
+                self.active_trades[symbol] = trade
+                EXECUTOR_OPEN_SYMBOLS.add(symbol)
+
+            tg(self._fmt_open(trade, balance, qty * actual_price))
+            print(f"  [EX] Trade opened ✅")
+            return True
+
+        except Exception as e:
+            print(f"  [EX] Open trade error: {e}")
+            tg(f"⚠️ <b>Trade execution error</b>\n{symbol} {direction}\n{str(e)[:200]}")
+            return False
+
+    def _monitor_loop(self):
+        while self._running:
+            try:
+                with self._lock:
+                    trades = list(self.active_trades.values())
+                for trade in trades:
+                    self._check_position(trade)
+            except Exception as e:
+                print(f"  [MONITOR] Error: {e}")
+            time.sleep(MONITOR_INTERVAL)
+
+    def _check_position(self, trade: ActiveTrade):
+        try:
+            pos = self.client.get_position(trade.symbol)
+
+            # Position gone — closed by exchange (SL, trailing stop, or TP)
+            pos_size = float(pos.get("total", 0)) if pos else 0
+            try:
+                sym_info  = self.client.get_symbol_info(trade.symbol)
+                min_sz    = float(sym_info.get("minTradeNum", 0.001))
+            except Exception:
+                min_sz    = 0.001
+            if pos is None or pos_size < min_sz:
+                self._handle_close(trade)
+                return
+
+            # Always get price from market endpoint — position markPrice unreliable
+            current_price = self.client.get_price(trade.symbol)
+            if current_price <= 0:
+                current_price = float(pos.get("markPrice") or
+                                      pos.get("info", {}).get("markPrice") or 0)
+
+            # Notify when trailing stop activates (price crossed TP1)
+            if not trade.tp1_hit and current_price > 0 and trade.tp1 > 0:
+                tp1_crossed = (trade.direction == "LONG"  and current_price >= trade.tp1) or \
+                              (trade.direction == "SHORT" and current_price <= trade.tp1)
+                if tp1_crossed:
+                    trade.tp1_hit = True
+                    pnl_est = self._calc_partial_pnl(trade, current_price, trade.size_total)
+                    sign = "+" if pnl_est >= 0 else ""
+                    tg(f"✅ <b>TP1 CROSSED — {trade.symbol}</b>\n"
+                       f"Price {_fp(current_price)} reached TP1 {_fp(trade.tp1)}\n"
+                       f"🎯 Trailing stop now active — Bitget trailing from peak\n"
+                       f"Unrealised: ${sign}{pnl_est:.2f}\n"
+                       f"<i>{_now()}</i>")
+                    print(f"  [EX] TP1 crossed — trailing stop now active on {trade.symbol}")
+
+            # 48h timeout — force close
+            if (time.time() - trade.open_time) / 3600 >= 48:
+                self._handle_timeout(trade)
+
+        except Exception as e:
+            print(f"  [CHECK] {trade.symbol}: {e}")
+
+    def _move_sl(self, trade: ActiveTrade, new_sl_price: float, reason: str):
+        """Cancel existing SL and place new one at new_sl_price."""
+        try:
+            self.client.cancel_tpsl_orders(trade.symbol)
+            time.sleep(0.3)
+            remaining = self.client.get_position(trade.symbol)
+            rem_size  = float(remaining.get("contracts", trade.size_total) or trade.size_total) if remaining else trade.size_total
+            new_sl    = self.client.place_sl_order(
+                trade.symbol, rem_size, new_sl_price, trade.direction.lower(),
+                client_oid=_client_oid("sl_mv")
+            )
+            trade.sl_order_id = new_sl.get("orderId", "") if new_sl else ""
+            trade.sl          = new_sl_price
+            print(f"  [EX] SL moved to {new_sl_price} ({reason})")
+            tg(f"🔒 <b>SL moved</b> — {trade.symbol}\n{reason}: SL → {_fp(new_sl_price)}")
+        except Exception as e:
+            print(f"  [EX] SL move failed: {e}")
+
+    def _handle_tp1(self, trade: ActiveTrade):
+        """TP1 hit: close 25% via market order, move SL to break-even."""
+        print(f"  [EX] TP1 hit on {trade.symbol}")
+        trade.tp1_hit = True
+        current_price = self.client.get_price(trade.symbol)
+
+        # Actually close 25% on exchange via market order
+        close_side = "sell" if trade.direction == "LONG" else "buy"
+        try:
+            sym_info  = self.client.get_symbol_info(trade.symbol)
+            vol_place = int(sym_info.get("volumePlace", 2))
+            close_qty = round(trade.size_tp1, vol_place)
+            min_size  = float(sym_info.get("minTradeNum", 0.001))
+            if close_qty >= min_size:
+                self.client.place_market_order(
+                    trade.symbol, close_side, close_qty,
+                    reduce_only=True, client_oid=_client_oid("tp1_close"))
+                print(f"  [EX] TP1 closed {close_qty} {trade.symbol} at market")
+            else:
+                print(f"  [EX] TP1 qty {close_qty} below min {min_size} — skipping partial")
+        except Exception as e:
+            print(f"  [EX] TP1 close error: {e}")
+
+        partial_pnl = self._calc_partial_pnl(trade, current_price, trade.size_tp1)
+        trade.realised_pnl += partial_pnl
+
+        # Move SL to break-even
+        self._move_sl(trade, trade.entry_price, "TP1 hit → break-even")
+
+        sign = "+" if partial_pnl >= 0 else ""
+        tg(f"✅ <b>TP1 HIT — {trade.symbol}</b>\n"
+           f"Closed 25% @ {_fp(current_price)}\n"
+           f"Partial: ${sign}{partial_pnl:.2f}\n"
+           f"SL → break-even {_fp(trade.entry_price)}\n"
+           f"<i>{_now()}</i>")
+
+    def _handle_tp2(self, trade: ActiveTrade, pos: dict):
+        """TP2 hit: close 35% via market order, activate trailing stop on runner."""
+        print(f"  [EX] TP2 hit on {trade.symbol}")
+        trade.tp2_hit = True
+        current_price = self.client.get_price(trade.symbol)
+
+        # Actually close 35% on exchange via market order
+        close_side = "sell" if trade.direction == "LONG" else "buy"
+        try:
+            sym_info  = self.client.get_symbol_info(trade.symbol)
+            vol_place = int(sym_info.get("volumePlace", 2))
+            close_qty = round(trade.size_tp2, vol_place)
+            min_size  = float(sym_info.get("minTradeNum", 0.001))
+            if close_qty >= min_size:
+                self.client.place_market_order(
+                    trade.symbol, close_side, close_qty,
+                    reduce_only=True, client_oid=_client_oid("tp2_close"))
+                print(f"  [EX] TP2 closed {close_qty} {trade.symbol} at market")
+        except Exception as e:
+            print(f"  [EX] TP2 close error: {e}")
+
+        partial_pnl   = self._calc_partial_pnl(trade, current_price, trade.size_tp2)
+        trade.realised_pnl += partial_pnl
+
+        # Cancel fixed SL and place native trailing stop
+        # Callback % scaled to volatility: high ATR → wider trail
+        try:
+            atr_pct = abs(trade.tp1 - trade.entry_price) / trade.entry_price * 100 / TP1_MULT if TP1_MULT > 0 else 1.5
+            callback_pct = max(1.0, min(3.0, atr_pct * 0.8))  # 1–3% range
+            self.client.cancel_tpsl_orders(trade.symbol)
+            time.sleep(0.4)
+            self._place_trailing_stop(trade, current_price, callback_pct=round(callback_pct, 1))
+        except Exception as e:
+            print(f"  [EX] Trailing stop failed ({e}) — falling back to fixed SL at TP1")
+            self._move_sl(trade, trade.tp1, "TP2 fallback → SL to TP1")
+
+        tg(self._fmt_tp2(trade, current_price, partial_pnl))
+
+    def _place_trailing_stop(self, trade: ActiveTrade, current_price: float,
+                              callback_pct: float = 1.5):
+        """
+        Place a native Bitget trailing stop using planType=moving_plan.
+        callback_pct: how far price must pull back from peak to trigger (e.g. 1.5 = 1.5%)
+        The stop follows price automatically on Bitget's servers — no polling needed.
+        """
+        sym      = _bg_symbol(trade.symbol)
+        hold_side = "buy" if trade.direction == "LONG" else "sell"
+
+        # Get remaining position size
+        try:
+            pos      = self.client.get_position(trade.symbol)
+            rem_size = float(pos.get("contracts") or pos.get("total") or trade.size_total)
+        except Exception:
+            rem_size = trade.size_total * 0.4  # estimate runner size
+
+        # Format size
+        try:
+            sym_info  = self.client.get_symbol_info(trade.symbol)
+            vol_place = int(sym_info.get("volumePlace", 2))
+            size_str  = f"{rem_size:.{vol_place}f}"
+        except Exception:
+            size_str  = str(round(rem_size, 2))
+
+        body = {
+            "symbol":        sym,
+            "productType":   PRODUCT_TYPE,
+            "marginCoin":    MARGIN_COIN,
+            "planType":      "moving_plan",
+            "triggerPrice":  _fmt_price(current_price),
+            "triggerType":   "mark_price",
+            "callbackRatio": f"{callback_pct / 100:.4f}",  # 1.5% → "0.0150"
+            "holdSide":      hold_side,
+            "size":          size_str,
+        }
+        print(f"  [EX] Placing trailing stop: {callback_pct}% callback on {sym} size={size_str}")
+        result = self.client._request("POST",
+                                      "/api/v2/mix/order/place-tpsl-order",
+                                      body=body)
+        print(f"  [EX] Trailing stop placed ✅")
+        tg(f"🎯 <b>Trailing stop active — {trade.symbol}</b>\n"
+           f"Callback: <b>{callback_pct}%</b> from peak\n"
+           f"Follows price automatically on Bitget")
+
+
+    def _handle_close(self, trade: ActiveTrade):
+        print(f"  [EX] Position closed: {trade.symbol}")
+        equity_now = self.client.get_total_equity()
+        total_pnl  = equity_now - trade.entry_equity
+        self.tracker.record(total_pnl)
+
+        # Determine outcome for ML recording
+        hold_hours = (time.time() - trade.open_time) / 3600
+        risk_usd   = trade.risk_usd if trade.risk_usd > 0 else 1
+        r_multiple = total_pnl / risk_usd if risk_usd else 0
+        if r_multiple > 2.0:     outcome = "WIN_TP3"
+        elif r_multiple > 0.5:   outcome = "WIN_TP2"
+        elif r_multiple > 0:     outcome = "WIN_TP1"
+        elif hold_hours >= 47:   outcome = "TIMEOUT"
+        else:                    outcome = "LOSS"
+
+        # Record to ML data store
+        try:
+            from ml_data_store import update_outcome_by_symbol
+            update_outcome_by_symbol(
+                trade.symbol, trade.direction,
+                outcome, r_multiple, hold_hours,
+                exit_price=equity_now  # proxy
+            )
+            print(f"  [ML] Outcome recorded: {trade.symbol} {outcome} {r_multiple:.2f}R")
+        except Exception as _ml_e:
+            print(f"  [ML] Outcome record error: {_ml_e}")
+
+        tg(self._fmt_close(trade, equity_now, total_pnl))
+        with self._lock:
+            self.active_trades.pop(trade.symbol, None)
+            EXECUTOR_OPEN_SYMBOLS.discard(trade.symbol)
+
+    def _handle_timeout(self, trade: ActiveTrade):
+        print(f"  [EX] 48h timeout on {trade.symbol}")
+        self.client.cancel_tpsl_orders(trade.symbol)
+        time.sleep(0.5)
+        self.client.close_position(trade.symbol, trade.hold_side)
+        tg(f"⏰ <b>48h TIMEOUT</b> — {trade.symbol}\nPosition closed at market.")
+        time.sleep(2)
+        self._handle_close(trade)
+
+    def _get_equity(self) -> float:
+        try:
+            return self.client.get_total_equity()
+        except Exception:
+            return 0.0
+
+    def _get_fill_price(self, symbol: str, order_id: str) -> Optional[float]:
+        try:
+            fills = self.client.get_order_fills(symbol, order_id)
+            if fills:
+                prices = [float(f.get("price", 0)) for f in fills]
+                return sum(prices) / len(prices)
+        except Exception:
+            pass
+        return None
+
+    def _calc_partial_pnl(self, trade: ActiveTrade, exit_price: float, qty: float) -> float:
+        """Estimate PnL for qty units of the position."""
+        if trade.entry_price <= 0:
+            return 0.0
+        price_diff = exit_price - trade.entry_price
+        if trade.direction == "SHORT":
+            price_diff = -price_diff
+        return round(price_diff * qty, 4)
+
+    def _fmt_open(self, t: ActiveTrade, balance: float, notional: float) -> str:
+        sl_pct  = abs(t.entry_price - t.sl) / t.entry_price * 100
+        tp2_pct = abs(t.tp2 - t.entry_price) / t.entry_price * 100
+        rr      = tp2_pct / sl_pct if sl_pct > 0 else 0
+        emoji   = "📈" if t.direction == "LONG" else "📉"
+        atr_pct_t    = abs(t.tp1 - t.entry_price) / t.entry_price * 100 if t.entry_price > 0 else 2.0
+        callback_pct = round(max(1.0, min(3.0, atr_pct_t * 0.6)), 1)
+        return (
+            f"{emoji} <b>TRADE OPENED — {t.symbol}</b>\n"
+            f"{t.confidence} · Score {t.score:.1f} · {t.session}\n\n"
+            f"<b>Entry</b>     {_fp(t.entry_price)}\n"
+            f"<b>Direction</b> {t.direction} · <b>{t.leverage}x</b>\n"
+            f"<b>Notional</b>  ~${notional:.2f}\n"
+            f"<b>Risk</b>      ${t.risk_usd:.2f}\n\n"
+            f"🛑 <b>SL</b>   {_fp(t.sl)}  ({sl_pct:.2f}%)\n"
+            f"🎯 <b>Trail</b> activates @ {_fp(t.tp1)} → trails {callback_pct}% from peak\n"
+            f"💰 <b>TP2</b>  {_fp(t.tp2)}  (+{tp2_pct:.1f}%)  R/R {rr:.1f}x\n\n"
+            f"<b>Wallet:</b> ${balance:.2f}  |  <i>{_now()}</i>"
         )
 
-        # Force universe load on startup with retries
-        print("Loading universe on startup...")
-        for attempt in range(5):
-            try:
-                self._refresh_universe()
-            except Exception as _re:
-                print(f"  Universe refresh error: {_re}")
-            if self.universe:
-                print(f"  Universe loaded: {len(self.universe)} coins")
-                break
-            print(f"  Retry {attempt+1}/5 in 10s...")
-            time.sleep(10)
+    def _fmt_tp2(self, t: ActiveTrade, price: float, pnl: float) -> str:
+        sign = "+" if pnl >= 0 else ""
+        return (
+            f"💰 <b>TP2 HIT — {t.symbol}</b>\n\n"
+            f"Partial: ${sign}{pnl:.2f}\n"
+            f"Realised: ${t.realised_pnl:+.2f}\n\n"
+            f"🏃 Runner active — SL locked at TP1 ({_fp(t.tp1)})\n"
+            f"<i>{_now()}</i>"
+        )
 
-        if not self.universe:
-            send_telegram("⚠️ Universe load failed — retrying every cycle")
+    def _fmt_close(self, t: ActiveTrade, equity: float, total_pnl: float) -> str:
+        sign    = "+" if total_pnl >= 0 else ""
+        emoji   = "🏆" if total_pnl > 0 else "🛑"
+        outcome = "WIN" if total_pnl > 0 else "LOSS"
+        hold_h  = (time.time() - t.open_time) / 3600
+        pnl_pct = total_pnl / t.entry_equity * 100 if t.entry_equity > 0 else 0
+        return (
+            f"{emoji} <b>TRADE CLOSED — {outcome}</b>\n"
+            f"{t.symbol} {t.direction}\n\n"
+            f"Entry:  {_fp(t.entry_price)}\n"
+            f"P&L:    <b>${sign}{total_pnl:.2f} ({sign}{pnl_pct:.2f}%)</b>\n"
+            f"Hold:   {hold_h:.1f}h\n\n"
+            f"<b>💼 Wallet: ${equity:.2f}</b>\n"
+            f"Today:  {self.tracker.wins}W / {self.tracker.losses}L  "
+            f"${self.tracker.pnl_usd:+.2f}\n"
+            f"<i>{_now()}</i>"
+        )
 
-        while True:
-            try:
-                self.run_cycle()
-            except KeyboardInterrupt:
-                raise
-            except Exception as e:
-                print(f"Cycle error: {e}")
-                time.sleep(5)
-            pass  # no pause — next cycle starts immediately
+
+# ══════════════════════════════════════════════════════════════════════
+#  SIGNAL TIERS
+# ══════════════════════════════════════════════════════════════════════
+_TIERS = [
+    (8.5, 20, 15, 10),
+    (7.0, 15, 12,  8),
+    (5.5, 12,  8,  5),
+    (2.5,  8,  5,  3),
+]
+
+def _calc_leverage(score: float, atr_pct: float) -> int:
+    if   score >= 8.5: base_lev = 15
+    elif score >= 7.0: base_lev = 12
+    elif score >= 5.5: base_lev =  8
+    else:              base_lev =  5
+    if   atr_pct >= 5.0: base_lev = max(3,  base_lev - 5)
+    elif atr_pct >= 3.0: base_lev = max(5,  base_lev - 3)
+    elif atr_pct < 1.0:  base_lev = min(base_lev + 2, MAX_LEVERAGE)
+    return min(base_lev, MAX_LEVERAGE)
 
 
-# ──────────────────────────────────────────────
-#  ENTRY POINT
-# ──────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════
+#  SINGLETON
+# ══════════════════════════════════════════════════════════════════════
+EXECUTOR_OPEN_SYMBOLS: set = set()
+executor = TradeExecutor()
+
+
 if __name__ == "__main__":
-    print(__doc__)
-    bot = Scanner()
-    try:
-        bot.run()
-    except KeyboardInterrupt:
-        print("\nBot stopped.")
-        send_telegram("🛑 <b>Scanner stopped by user.</b>")
+    print("Testing Bitget connection...")
+    client = BitgetClient()
+    if not BITGET_API_KEY:
+        print("No API key — set BITGET_API_KEY in .env")
+    else:
+        try:
+            bal = client.get_balance()
+            eq  = client.get_total_equity()
+            pos = client.get_positions()
+            print(f"  Balance: ${bal:.4f} USDT")
+            print(f"  Equity:  ${eq:.4f} USDT")
+            print(f"  Open positions: {len(pos)}")
+            print("  Connection OK ✅")
+        except Exception as e:
+            print(f"  Connection FAILED: {e}")
