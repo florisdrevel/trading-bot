@@ -1,8 +1,7 @@
-ccxt
-pandas==2.2.3
-pandas_ta==0.3.14b
-requests
-python-dotenv
-numpy
-xgboost
-scikit-learn
+
+ccxt==4.3.89
+pandas==2.2.2
+pandas-ta-openbb
+requests==2.32.3
+python-dotenv==1.0.1
+numpy==1.26.4
