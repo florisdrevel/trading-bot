@@ -791,6 +791,7 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     short_confirms = 0
     reasons_l = []
     reasons_s = []
+    score_regime_mult = 1.0  # default — updated by regime block below
 
     # ════════════════════════════════════════════
     # GATE 1 — TREND  (always fires one side, max 4.5 pts)
