@@ -977,10 +977,15 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
 
     # ── HTF Bias filter — only trade WITH the daily trend ────────
     htf_bias, bias_reason = get_htf_bias()
+    # LONG bias → longs only
+    # SHORT bias → shorts only (confirmed BTC downtrend)
+    # NEUTRAL → longs only (crypto is long-biased, shorts in chop = low edge)
     if htf_bias == "SHORT" and direction == "LONG":
         return None
-    if htf_bias == "LONG"  and direction == "SHORT":
+    if htf_bias == "LONG" and direction == "SHORT":
         return None
+    if htf_bias == "NEUTRAL" and direction == "SHORT":
+        return None  # no shorts in choppy/neutral market
 
         # ── Trend quality: reject extended / chasing entries ────────
     try:
