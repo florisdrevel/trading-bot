@@ -703,6 +703,7 @@ class TradeExecutor:
                 price_place_t= int(sym_info_t.get("pricePlace", 4))
                 vol_place_t  = int(sym_info_t.get("volumePlace", 2))
                 atr_pct_t    = (getattr(sig, "atr", 0) / actual_price * 100) if actual_price > 0 else 2.0
+                # callback_pct as percentage string e.g. "1.5" for 1.5%
                 callback_pct = round(max(1.0, min(3.0, atr_pct_t * 0.6)), 1)
                 trail_body = {
                     "symbol":        _bg_symbol(symbol),
@@ -711,16 +712,18 @@ class TradeExecutor:
                     "planType":      "moving_plan",
                     "triggerPrice":  f"{tp1:.{price_place_t}f}",
                     "triggerType":   "mark_price",
-                    "callbackRatio": f"{callback_pct/100:.4f}",
+                    "callbackRatio": str(callback_pct),  # e.g. "1.5" not "0.0150"
                     "holdSide":      hold_side,
                     "size":          f"{qty:.{vol_place_t}f}",
                 }
-                self.client._request("POST", "/api/v2/mix/order/place-tpsl-order",
+                result = self.client._request("POST", "/api/v2/mix/order/place-tpsl-order",
                                      body=trail_body)
+                print(f"  [EX] Trailing stop response: {result}")
                 print(f"  [EX] ✅ Trailing stop: activates @ {_fp(tp1)}, "
                       f"callback {callback_pct}%")
             except Exception as _te:
-                print(f"  [EX] Trailing stop failed: {_te} — SL only protection")
+                print(f"  [EX] ⚠️ Trailing stop FAILED: {_te}")
+                print(f"  [EX] Trail body was: {trail_body}")
 
             # Record trade
             trade = ActiveTrade(
