@@ -79,7 +79,7 @@ _load_ml_config()
 #  ⚙️  CONFIGURATION
 # ──────────────────────────────────────────────
 TOP_N_COINS      = 150      # Expanded universe — more candidates = better picks
-WORKERS          = 20        # More threads for larger universe
+WORKERS          = 12        # Threads — scales with universe size
 SYMBOL_REFRESH   = 1800      # Re-rank coins every 30 min (seconds)
 HEARTBEAT_EVERY  = 3600      # Telegram status ping interval (seconds)
 
@@ -960,6 +960,9 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
 
     score = round(min(raw_pts / TRUE_MAX_PTS * 10, 10.0), 2)
 
+    # Apply regime multiplier — RANGING reduces effective score
+    score = round(score * score_regime_mult, 2)
+
     if score < MIN_SCORE:
         return None
     if confirms < MIN_CONFIRMATIONS:
@@ -1021,13 +1024,15 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
         short_pts = short_pts * 0.7
 
     # Macro regime: skip VOLATILE spikes, allow RANGING with penalty already applied
-    # Block RANGING — trend signals in sideways market get stopped out
+    # RANGING penalty — reduces score so only strong signals survive
+    # Hard block caused zero signals in quiet markets (BTC ADX < 25)
+    # Penalty means FET-style 6.6 would need ~8.5 raw to pass — effectively filtered
     if regime == "RANGING":
-        return None
-
-    # Block extreme volatility spikes
-    if regime == "VOLATILE" and atr_mult > 2.5:
-        return None
+        score_regime_mult = 0.65  # requires much stronger signal to pass MIN_SCORE
+    elif regime == "VOLATILE" and atr_mult > 2.5:
+        return None  # still hard-block extreme volatility
+    else:
+        score_regime_mult = 1.0
 
     reasons.append(f"Regime: {regime} ADX={adx:.0f}")
 
