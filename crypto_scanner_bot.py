@@ -90,7 +90,7 @@ MAX_PRICE_CHANGE = 25.0       # Ignore pumped/rugged coins already >25%
 MIN_TRADES       = 1_000      # Min 24h trade count — real liquidity check
 
 # ── Signal quality gates ──
-MIN_SCORE        = 5.5        # Quality floor — high conviction signals only
+MIN_SCORE        = 7.0        # ELITE+ only — no mediocre signals
 
 # Correlation groups — max 1 open position per group at a time
 CORR_GROUPS = [
@@ -99,7 +99,7 @@ CORR_GROUPS = [
     {"LINK", "UNI", "AAVE", "CRV", "MKR", "ENA"},                  # DeFi
     {"FET", "RENDER", "TAO", "WLD", "NEAR"},                        # AI tokens
 ]
-MIN_RR           = 1.8        # Risk/reward minimum
+MIN_RR           = 2.0        # Minimum 2:1 R/R — only asymmetric setups
 
 # ── HTF cache — 4h/1d data doesn't change fast, no need to re-fetch every cycle ──
 HTF_CACHE_TTL    = {
@@ -138,7 +138,7 @@ SIGNAL_TIERS = [
 ]
 
 # ── Alert dedup: same coin+direction silent for this many seconds ──
-ALERT_COOLDOWN   = 7200      # 2 hours — allows re-entry in strong trends
+ALERT_COOLDOWN   = 14400     # 4 hours — prevents overtrading same coin
 
 # ══════════════════════════════════════════════════════
 #  RISK GUARD PARAMETERS  — all four hard rules
@@ -1483,49 +1483,70 @@ def get_market_regime() -> tuple:
 # ══════════════════════════════════════════════════════
 
 _htf_bias_cache     = {"bias": "NEUTRAL", "ts": 0.0, "reason": ""}
-_HTF_BIAS_TTL       = 3600   # re-check every hour
+_HTF_BIAS_TTL       = 14400  # re-check every 4h (matches 4h candle structure)
 
 def get_htf_bias() -> tuple[str, str]:
     """
-    Returns (bias, reason) where bias is LONG / SHORT / NEUTRAL.
-    
-    Uses BTC daily candles to determine macro trend:
-    - Price > EMA50(1d) AND EMA50 > EMA200(1d) → LONG bias
-    - Price < EMA50(1d) AND EMA50 < EMA200(1d) → SHORT bias
-    - Mixed                                     → NEUTRAL (trade both)
-    
-    Cached for 1 hour — only one BTC daily fetch per hour.
+    4h swing structure bias — updates every 4h.
+    Looks at last 3 swing highs and lows on BTC 4h chart.
+    Higher highs + higher lows = LONG bias (uptrend structure)
+    Lower highs + lower lows  = SHORT bias (downtrend structure)
+    Mixed = NEUTRAL
+    Much more responsive than daily EMA — reflects current momentum.
     """
     global _htf_bias_cache
     if time.time() - _htf_bias_cache["ts"] < _HTF_BIAS_TTL:
         return _htf_bias_cache["bias"], _htf_bias_cache["reason"]
 
     try:
-        df = fetch_ohlcv("BTC/USDT", "1d", 220)
-        if df is None or len(df) < 200:
+        df = fetch_ohlcv("BTC/USDT", "4h", 60)
+        if df is None or len(df) < 30:
             return "NEUTRAL", "insufficient BTC data"
 
-        df = enrich(df)
-        last  = df.iloc[-1]
-        price = float(last["Close"])
-        e50   = float(last.get("ema50",  0))
-        e200  = float(last.get("ema200", 0))
+        highs = df["High"].values
+        lows  = df["Low"].values
 
-        if e50 <= 0 or e200 <= 0:
-            return "NEUTRAL", "EMA not ready"
+        # Find last 3 swing highs (local maxima over 3-bar window)
+        swing_highs = []
+        swing_lows  = []
+        for i in range(3, len(highs) - 1):
+            if highs[i] > highs[i-1] and highs[i] > highs[i-2] and highs[i] > highs[i+1]:
+                swing_highs.append(float(highs[i]))
+            if lows[i] < lows[i-1] and lows[i] < lows[i-2] and lows[i] < lows[i+1]:
+                swing_lows.append(float(lows[i]))
 
-        # Strong uptrend: price AND ema50 both above ema200
-        if price > e50 and e50 > e200:
+        # Need at least 2 of each
+        if len(swing_highs) < 2 or len(swing_lows) < 2:
+            return "NEUTRAL", "insufficient swing points"
+
+        # Use last 3 swings
+        sh = swing_highs[-3:] if len(swing_highs) >= 3 else swing_highs
+        sl = swing_lows[-3:]  if len(swing_lows)  >= 3 else swing_lows
+
+        # Higher highs AND higher lows = uptrend
+        hh = all(sh[i] > sh[i-1] for i in range(1, len(sh)))
+        hl = all(sl[i] > sl[i-1] for i in range(1, len(sl)))
+        # Lower highs AND lower lows = downtrend
+        lh = all(sh[i] < sh[i-1] for i in range(1, len(sh)))
+        ll = all(sl[i] < sl[i-1] for i in range(1, len(sl)))
+
+        price = float(df["Close"].iloc[-1])
+
+        if hh and hl:
             bias   = "LONG"
-            reason = f"BTC: price>${_fmt_p(price)} > EMA50>${_fmt_p(e50)} > EMA200${_fmt_p(e200)}"
-        # Strong downtrend: price AND ema50 both below ema200
-        elif price < e50 and e50 < e200:
+            reason = f"BTC 4h: HH+HL structure — uptrend ({_fmt_p(price)})"
+        elif lh and ll:
             bias   = "SHORT"
-            reason = f"BTC: price${_fmt_p(price)} < EMA50${_fmt_p(e50)} < EMA200${_fmt_p(e200)}"
-        # Mixed — trade both directions
+            reason = f"BTC 4h: LH+LL structure — downtrend ({_fmt_p(price)})"
+        elif hh or hl:
+            bias   = "LONG"
+            reason = f"BTC 4h: partial bullish structure ({_fmt_p(price)})"
+        elif lh or ll:
+            bias   = "SHORT"
+            reason = f"BTC 4h: partial bearish structure ({_fmt_p(price)})"
         else:
             bias   = "NEUTRAL"
-            reason = f"BTC mixed: price${_fmt_p(price)} E50${_fmt_p(e50)} E200${_fmt_p(e200)}"
+            reason = f"BTC 4h: mixed structure — no clear bias ({_fmt_p(price)})"
 
         _htf_bias_cache = {"bias": bias, "ts": time.time(), "reason": reason}
         print(f"  [BIAS] {bias} — {reason}")
@@ -1534,11 +1555,6 @@ def get_htf_bias() -> tuple[str, str]:
     except Exception as e:
         print(f"  [BIAS] Error: {e}")
         return "NEUTRAL", str(e)
-
-def _fmt_p(p: float) -> str:
-    if p >= 1000: return f"${p:,.0f}"
-    if p >= 1:    return f"${p:.2f}"
-    return f"${p:.4f}"
 
 
 class Scanner:
