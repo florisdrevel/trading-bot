@@ -546,6 +546,17 @@ class TradeExecutor:
             print(f"  [SYNC] Startup sync error: {e}")
 
     def on_signal(self, sig) -> bool:
+        # Hard check: query Bitget directly for actual open position count
+        try:
+            actual_positions = self.client.get_positions()
+            actual_count = len(actual_positions)
+            if actual_count >= MAX_OPEN_POSITIONS:
+                print(f"  [EX] Skipping {sig.symbol} — Bitget shows {actual_count} positions open")
+                tg(f"⏭ {sig.symbol} skipped — {actual_count}/{MAX_OPEN_POSITIONS} positions on Bitget")
+                return False
+        except Exception as _pc:
+            print(f"  [EX] Position count check failed: {_pc}")
+
         with self._lock:
             if len(self.active_trades) >= MAX_OPEN_POSITIONS:
                 print(f"  [EX] Skipping {sig.symbol} — max {MAX_OPEN_POSITIONS} positions")
@@ -712,7 +723,7 @@ class TradeExecutor:
                     "planType":      "moving_plan",
                     "triggerPrice":  f"{tp1:.{price_place_t}f}",
                     "triggerType":   "mark_price",
-                    "callbackRatio": str(callback_pct),  # e.g. "1.5" not "0.0150"
+                    "rangeRate":     str(int(callback_pct)),  # e.g. "1" for 1% — Bitget field name
                     "holdSide":      hold_side,
                     "size":          f"{qty:.{vol_place_t}f}",
                 }
