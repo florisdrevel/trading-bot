@@ -1819,10 +1819,10 @@ class Scanner:
             # Reset flag when risk clears
             self._risk_warned = False
 
-        # ── Execute best signals up to MAX_OPEN_POSITIONS ──────
-        # Full universe scanned, ranked by score/ML prob
-        # Execute up to MAX_OPEN_POSITIONS per cycle — executor enforces the cap
-        MAX_TRADES_PER_CYCLE = MAX_OPEN_POSITIONS  # up to 5 per cycle
+        # ── Execute TOP 2 signals only ──────────────────────────
+        # Full universe scanned and ranked — only best 2 executed per cycle
+        # Quality over quantity — executor enforces the 5-position hard cap
+        MAX_TRADES_PER_CYCLE = 2
         executed_this_cycle  = 0
 
         if new_alerts:
@@ -1840,7 +1840,7 @@ class Scanner:
             projected_risk = guard.open_risk_pct() + pos["risk_pct"]
             if projected_risk > MAX_OPEN_RISK_PCT * 100 * 1.5:
                 print(f"  ⚠️  {sig.symbol} skipped — would breach open risk cap")
-                continue
+                continue  # no TG notification
 
             # Guard 5: Correlation filter — max 1 per correlated group
             open_bases = {s.split("/")[0] for s in guard.open_trades.keys()}
@@ -1876,7 +1876,6 @@ class Scanner:
                         executed_this_cycle += 1
                     else:
                         print(f"  [EX] Trade skipped: {sig.symbol}")
-                        send_telegram(f"⏭ {sig.symbol} skipped — check Railway logs")
                 except Exception as _ex:
                     print(f"  [EX] Executor error: {_ex}")
                     send_telegram(f"⚠️ Executor error on {sig.symbol}:\n{_ex}")
