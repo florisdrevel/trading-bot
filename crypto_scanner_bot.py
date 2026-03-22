@@ -1776,12 +1776,17 @@ class Scanner:
                     raw_positions = _trade_executor.client.get_positions()
                     open_on_bitget = set()
                     for p in raw_positions:
-                        # ccxt field is "contracts" not "total"
-                        qty = float(p.get("contracts") or p.get("contractSize") or 0)
+                        # Bitget raw API uses "total" field
+                        qty = float(p.get("total") or p.get("contracts") or 0)
                         if qty > 0:
-                            # ccxt symbol: "XRP/USDT:USDT" -> normalize to "XRP/USDT"
+                            # Bitget symbol: "SIGNUSDT" → normalize to "SIGN/USDT"
                             sym_raw = p.get("symbol", "")
-                            sym_norm = sym_raw.split(":")[0]  # "XRP/USDT"
+                            # Remove USDT suffix and add /USDT
+                            if sym_raw.endswith("USDT"):
+                                base = sym_raw[:-4]
+                                sym_norm = f"{base}/USDT"
+                            else:
+                                sym_norm = sym_raw.split(":")[0]
                             open_on_bitget.add(sym_norm)
 
 
@@ -1791,9 +1796,11 @@ class Scanner:
                             guard.remove_trade(s)
                             print(f"  [SYNC] Cleared: {s}")
 
-                    # If Bitget has no positions, clear everything
-                    if not open_on_bitget:
-                        guard.open_trades.clear()
+                    # Only clear guard if we confirmed positions via API
+                    # Don't clear if open_on_bitget is empty due to API failure
+                    if raw_positions is not None:
+                        if not open_on_bitget:
+                            guard.open_trades.clear()
 
                 except Exception as _sync_e:
                     print(f"  [SYNC] Error: {_sync_e}")
