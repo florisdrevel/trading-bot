@@ -1030,15 +1030,23 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
         short_pts = short_pts * 0.7
 
     # Macro regime: skip VOLATILE spikes, allow RANGING with penalty already applied
-    # RANGING penalty — reduces score so only strong signals survive
-    # Hard block caused zero signals in quiet markets (BTC ADX < 25)
-    # Penalty means FET-style 6.6 would need ~8.5 raw to pass — effectively filtered
-    if regime == "RANGING":
-        score_regime_mult = 0.65  # requires much stronger signal to pass MIN_SCORE
-    elif regime == "VOLATILE" and atr_mult > 2.5:
-        return None  # still hard-block extreme volatility
+    # RANGING penalty — only penalise when signal goes against HTF bias
+    # With-trend signals get mild penalty only (0.85x)
+    # Counter-trend signals already blocked by bias filter above
+    # This prevents 100% filter rate in downtrend/ranging markets
+    htf_bias_now, _ = get_htf_bias()
+    signal_with_trend = (
+        (direction == "LONG"  and htf_bias_now in ("LONG",  "NEUTRAL")) or
+        (direction == "SHORT" and htf_bias_now in ("SHORT", "NEUTRAL"))
+    )
+    if regime == "VOLATILE" and atr_mult > 2.5:
+        return None  # hard-block extreme volatility
+    elif regime == "RANGING" and signal_with_trend:
+        score_regime_mult = 0.85  # mild penalty — trending coin in ranging BTC
+    elif regime == "RANGING" and not signal_with_trend:
+        score_regime_mult = 0.65  # strong penalty — counter-trend (rare, bias filter catches most)
     else:
-        score_regime_mult = 1.0
+        score_regime_mult = 1.0   # TRENDING regime — no penalty
 
     reasons.append(f"Regime: {regime} ADX={adx:.0f}")
 
@@ -1620,7 +1628,7 @@ class Scanner:
             f"\U0001f493 <b>Scanner Heartbeat</b>  [{ts}]\n"
             f"Universe: {len(self.universe)} coins · Cycle #{self.cycle}\n"
             f"Filtered: {pct} ({pf}/{sc})\n"
-            f"Signals: {self.stats['signals']}  Alerts: {self.stats['alerts_sent']}\n"
+            f"Signals: {self.stats['signals']}  Executed: {self.stats['alerts_sent']}\n"
             f"Open positions: <b>{open_count}</b> / {MAX_OPEN_POSITIONS} · Risk: <b>{open_risk:.1f}%</b> / {MAX_OPEN_RISK_PCT*100:.0f}%\n"
             f"Daily P&L: {guard.daily_pnl_pct:+.1f}% / -{DAILY_LOSS_LIMIT*100:.0f}% limit"
             f"{ml_str}{halt_str}{news_str}"
@@ -1705,7 +1713,6 @@ class Scanner:
 
         # Deduplicate and send
         new_alerts = [s for s in signals if not self._is_dup(s.symbol, s.direction, s.score)]
-        self.stats["alerts_sent"] += len(new_alerts)
         if signals and not new_alerts:
             print(f"  [DUP] All {len(signals)} signals filtered as duplicates")
 
@@ -1831,6 +1838,7 @@ class Scanner:
                 continue
             send_telegram(format_signal_msg(sig, i, len(new_alerts[:MAX_TRADES_PER_CYCLE])))
             self._mark(sig.symbol, sig.direction, sig.score)
+            self.stats["alerts_sent"] += 1  # count only actually dispatched signals
             # Record to ML data store for future training
             if _ML_AVAILABLE:
                 try:
