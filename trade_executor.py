@@ -552,7 +552,6 @@ class TradeExecutor:
             actual_count = len(actual_positions)
             if actual_count >= MAX_OPEN_POSITIONS:
                 print(f"  [EX] Skipping {sig.symbol} — Bitget shows {actual_count} positions open")
-                tg(f"⏭ {sig.symbol} skipped — {actual_count}/{MAX_OPEN_POSITIONS} positions on Bitget")
                 return False
         except Exception as _pc:
             print(f"  [EX] Position count check failed: {_pc}")
@@ -560,7 +559,6 @@ class TradeExecutor:
         with self._lock:
             if len(self.active_trades) >= MAX_OPEN_POSITIONS:
                 print(f"  [EX] Skipping {sig.symbol} — max {MAX_OPEN_POSITIONS} positions")
-                tg(f"⏭ {sig.symbol} skipped — max positions open")
                 return False
             if any(t.symbol == sig.symbol for t in self.active_trades.values()):
                 print(f"  [EX] Skipping {sig.symbol} — already have position")
@@ -636,7 +634,7 @@ class TradeExecutor:
                 qty       = max(round(notional / entry, vol_place), min_size)
                 print(f"  [EX] High funding ({funding_rate*100:.3f}%) — size halved")
             elif funding_cost_24h > 0.005:  # >0.5% daily — skip entirely
-                tg(f"⚠️ {symbol} skipped — funding rate {funding_rate*100:.3f}% too high")
+                print(f"  [EX] {symbol} skipped — funding rate {funding_rate*100:.3f}% too high")
                 return False
 
             # Step 1: Set leverage
