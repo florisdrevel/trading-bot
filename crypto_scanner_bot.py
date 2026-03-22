@@ -1765,45 +1765,21 @@ class Scanner:
             self.news_event_key = ""
             print(f"  ✅ News window cleared — signals resuming")
 
-        # Guard 3: Open risk check
-        # Sync guard with ACTUAL Bitget positions (source of truth)
+        # Guard 3: Sync open_trades directly from executor's active_trades
+        # executor.active_trades IS the source of truth — no separate sync needed
         if _EXECUTOR_AVAILABLE and _trade_executor is not None:
-            import os as _os4
-            if _os4.getenv("BITGET_API_KEY"):
-                try:
-                    # Get symbols actually open on Bitget via ccxt
-                    # ccxt returns: symbol="XRP/USDT:USDT", contracts=8.0
-                    raw_positions = _trade_executor.client.get_positions()
-                    open_on_bitget = set()
-                    for p in raw_positions:
-                        # Bitget raw API uses "total" field
-                        qty = float(p.get("total") or p.get("contracts") or 0)
-                        if qty > 0:
-                            # Bitget symbol: "SIGNUSDT" → normalize to "SIGN/USDT"
-                            sym_raw = p.get("symbol", "")
-                            # Remove USDT suffix and add /USDT
-                            if sym_raw.endswith("USDT"):
-                                base = sym_raw[:-4]
-                                sym_norm = f"{base}/USDT"
-                            else:
-                                sym_norm = sym_raw.split(":")[0]
-                            open_on_bitget.add(sym_norm)
-
-
-                    # Clear guard entries not on Bitget
-                    for s in list(guard.open_trades.keys()):
-                        if s not in open_on_bitget:
-                            guard.remove_trade(s)
-                            print(f"  [SYNC] Cleared: {s}")
-
-                    # Only clear guard if we confirmed positions via API
-                    # Don't clear if open_on_bitget is empty due to API failure
-                    if raw_positions is not None:
-                        if not open_on_bitget:
-                            guard.open_trades.clear()
-
-                except Exception as _sync_e:
-                    print(f"  [SYNC] Error: {_sync_e}")
+            with _trade_executor._lock:
+                executor_syms = set(_trade_executor.active_trades.keys())
+            # Remove guard entries not in executor
+            for s in list(guard.open_trades.keys()):
+                if s not in executor_syms:
+                    guard.remove_trade(s)
+            # Add executor entries missing from guard
+            for s in executor_syms:
+                if s not in guard.open_trades:
+                    t = _trade_executor.active_trades.get(s)
+                    direction = t.direction if t else "LONG"
+                    guard.add_trade(s, RISK_PER_TRADE * 100, direction)
 
         over_risk, risk_msg = guard.check_open_risk()
         if over_risk:
