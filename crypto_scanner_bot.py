@@ -37,7 +37,7 @@ try:
 except ImportError:
     _trade_executor     = None
     _EXECUTOR_AVAILABLE = False
-    MAX_OPEN_POSITIONS  = 5  # fallback
+    MAX_OPEN_POSITIONS  = 3  # fallback (matches executor)
 
 # ── ML Engine ─────────────────────────────────────────────────
 try:
@@ -84,13 +84,13 @@ SYMBOL_REFRESH   = 1800      # Re-rank coins every 30 min (seconds)
 HEARTBEAT_EVERY  = 3600      # Telegram status ping interval (seconds)
 
 # ── Pre-filter thresholds (cheap checks before heavy indicator work) ──
-MIN_VOLUME_USD   = 5_000_000  # 24h quote volume minimum — kills illiquid noise
+MIN_VOLUME_USD   = 15_000_000  # 24h volume — eliminates thin manipulated coins
 MIN_PRICE_CHANGE = 0.1        # Lowered — catch setups in low-vol market
 MAX_PRICE_CHANGE = 25.0       # Ignore pumped/rugged coins already >25%
 MIN_TRADES       = 1_000      # Min 24h trade count — real liquidity check
 
 # ── Signal quality gates ──
-MIN_SCORE        = 7.0        # ELITE+ only — no mediocre signals
+MIN_SCORE        = 6.5        # ELITE signals — strong but achievable
 
 # Correlation groups — max 1 open position per group at a time
 CORR_GROUPS = [
