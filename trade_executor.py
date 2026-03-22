@@ -776,16 +776,25 @@ class TradeExecutor:
         try:
             pos = self.client.get_position(trade.symbol)
 
-            # Position gone — closed by exchange (SL, trailing stop, or TP)
+            # Position gone — require 2 consecutive empty reads before closing
+            # Prevents false close from transient API hiccups
             pos_size = float(pos.get("total", 0)) if pos else 0
             try:
                 sym_info  = self.client.get_symbol_info(trade.symbol)
                 min_sz    = float(sym_info.get("minTradeNum", 0.001))
             except Exception:
                 min_sz    = 0.001
+
             if pos is None or pos_size < min_sz:
-                self._handle_close(trade)
+                # First empty read — wait and check again
+                trade._close_strikes = getattr(trade, "_close_strikes", 0) + 1
+                if trade._close_strikes >= 2:
+                    self._handle_close(trade)
+                else:
+                    print(f"  [CHECK] {trade.symbol}: position appears gone (strike {trade._close_strikes}/2) — confirming...")
                 return
+            else:
+                trade._close_strikes = 0  # reset on successful read
 
             # Always get price from market endpoint — position markPrice unreliable
             current_price = self.client.get_price(trade.symbol)
