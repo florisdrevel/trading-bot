@@ -716,6 +716,8 @@ class TradeExecutor:
                 atr_pct_t    = (getattr(sig, "atr", 0) / actual_price * 100) if actual_price > 0 else 2.0
                 # callback_pct as percentage string e.g. "1.5" for 1.5%
                 callback_pct = round(max(1.0, min(3.0, atr_pct_t * 0.6)), 1)
+                # moving_plan uses "buy"/"sell" for holdSide (not "long"/"short")
+                trail_hold_side = "buy" if direction == "LONG" else "sell"
                 trail_body = {
                     "symbol":        _bg_symbol(symbol),
                     "productType":   PRODUCT_TYPE,
@@ -723,8 +725,8 @@ class TradeExecutor:
                     "planType":      "moving_plan",
                     "triggerPrice":  f"{tp1:.{price_place_t}f}",
                     "triggerType":   "mark_price",
-                    "rangeRate":     str(int(callback_pct)),  # e.g. "1" for 1% — Bitget field name
-                    "holdSide":      hold_side,
+                    "rangeRate":     str(int(callback_pct)),
+                    "holdSide":      trail_hold_side,
                     "size":          f"{qty:.{vol_place_t}f}",
                 }
                 result = self.client._request("POST", "/api/v2/mix/order/place-tpsl-order",
