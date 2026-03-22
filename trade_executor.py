@@ -50,7 +50,7 @@ MARGIN_MODE        = "crossed"
 
 # Risk config
 RISK_PCT           = 0.01             # 1% account per trade
-MAX_OPEN_POSITIONS = 5                # 5 concurrent positions
+MAX_OPEN_POSITIONS = 3                # 3 high-quality positions max
 DAILY_LOSS_LIMIT   = 0.05             # 5% daily loss → halt
 MAX_LEVERAGE       = 20
 
