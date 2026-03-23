@@ -84,7 +84,7 @@ SYMBOL_REFRESH   = 1800      # Re-rank coins every 30 min (seconds)
 HEARTBEAT_EVERY  = 3600      # Telegram status ping interval (seconds)
 
 # ── Pre-filter thresholds (cheap checks before heavy indicator work) ──
-MIN_VOLUME_USD   = 15_000_000  # 24h volume — eliminates thin manipulated coins
+MIN_VOLUME_USD   = 10_000_000  # 24h volume — filters micro-caps, keeps liquid mid-caps
 MIN_PRICE_CHANGE = 0.1        # Lowered — catch setups in low-vol market
 MAX_PRICE_CHANGE = 25.0       # Ignore pumped/rugged coins already >25%
 MIN_TRADES       = 1_000      # Min 24h trade count — real liquidity check
