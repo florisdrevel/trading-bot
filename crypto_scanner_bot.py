@@ -1962,3 +1962,4 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\nBot stopped.")
         send_telegram("🛑 <b>Scanner stopped by user.</b>")
+ 
