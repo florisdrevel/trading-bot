@@ -1072,6 +1072,8 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     swing_highs_sl = _fractal_highs(df1h, n=3)
     max_sl_dist    = atr * 2.0   # never look further than 2×ATR for structure
 
+    MIN_SL_PCT = 0.02  # minimum 2% SL distance — prevents noise stopouts
+
     if direction == "LONG":
         # Find nearest swing low BELOW price within 2×ATR
         sl_candidates = [l for l in swing_lows_sl
@@ -1079,12 +1081,13 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
                          and (price - l) >= atr * 0.5]  # min 0.5×ATR away
         if sl_candidates:
             struct_sl = max(sl_candidates) * 0.999  # 0.1% below structure
-            # Use structure SL if tighter than ATR SL (better R/R)
             sl = round(struct_sl if struct_sl > atr_sl_long else atr_sl_long, 8)
-            if struct_sl > atr_sl_long:
-                reasons.append(f"SL @ swing low") if 'reasons' in dir() else None
         else:
             sl = round(atr_sl_long, 8)
+        # Enforce minimum SL distance
+        min_sl = round(price * (1 - MIN_SL_PCT), 8)
+        if sl > min_sl:
+            sl = min_sl  # widen SL to minimum distance
         tp1 = round(price + atr * TP1_MULT, 8)
         tp2 = round(price + atr * TP2_MULT, 8)
         tp3 = round(price + atr * _tp3_mult, 8)
@@ -1098,6 +1101,10 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
             sl = round(struct_sl if struct_sl < atr_sl_short else atr_sl_short, 8)
         else:
             sl = round(atr_sl_short, 8)
+        # Enforce minimum SL distance
+        min_sl = round(price * (1 + MIN_SL_PCT), 8)
+        if sl < min_sl:
+            sl = min_sl  # widen SL to minimum distance
         tp1 = round(price - atr * TP1_MULT, 8)
         tp2 = round(price - atr * TP2_MULT, 8)
         tp3 = round(price - atr * _tp3_mult, 8)
