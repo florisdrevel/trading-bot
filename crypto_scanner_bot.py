@@ -1044,7 +1044,7 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     elif regime == "RANGING" and 0 <= _hour < 6:
         return None  # no RANGING trades during dead hours (00-06 UTC)
     elif regime == "RANGING" and signal_with_trend:
-        score_regime_mult = 0.85  # mild penalty — trending coin in ranging BTC
+        score_regime_mult = 0.78  # stronger penalty — ranging market reduces edge
     elif regime == "RANGING" and not signal_with_trend:
         score_regime_mult = 0.65  # strong penalty — counter-trend
     else:
@@ -1062,8 +1062,21 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     # RANGING  (ADX<20): no runner — exit fully at TP2
     # VOLATILE (ATR spike): smaller 3x ATR runner
     _tp3_mult = TP3_MULT
-    if regime == "RANGING":  _tp3_mult = TP2_MULT + 0.5  # slightly beyond TP2 — no full runner
-    elif regime == "VOLATILE": _tp3_mult = 3.0
+    _tp2_mult = TP2_MULT  # default — overridden for RANGING below
+    if regime == "RANGING" and 0 <= _hour < 6:
+        return None  # no RANGING trades during dead hours (00-06 UTC)
+    elif regime == "RANGING" and signal_with_trend:
+        score_regime_mult = 0.78
+        _tp2_mult = 2.0   # tight TP — capture range bounce, not breakout
+        _tp3_mult = 2.5
+    elif regime == "RANGING" and not signal_with_trend:
+        score_regime_mult = 0.65
+        _tp2_mult = 2.0
+        _tp3_mult = 2.5
+    elif regime == "VOLATILE" and atr_mult > 2.5:
+        return None
+    else:
+        score_regime_mult = 1.0
 
     # ── Structure-based SL: use nearest swing level within 2×ATR ──
     # Falls back to ATR-based if no structure found nearby
@@ -1090,9 +1103,9 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
         min_sl = round(price * (1 - MIN_SL_PCT), 8)
         if sl > min_sl:
             sl = min_sl  # widen SL to minimum distance
-        tp1 = round(price + atr * TP1_MULT, 8)
-        tp2 = round(price + atr * TP2_MULT, 8)
-        tp3 = round(price + atr * _tp3_mult, 8)
+        tp1 = round(price + atr * TP1_MULT,  8)
+        tp2 = round(price + atr * _tp2_mult,  8)
+        tp3 = round(price + atr * _tp3_mult,  8)
     else:
         # Find nearest swing high ABOVE price within 2×ATR
         sl_candidates = [h for h in swing_highs_sl
@@ -1107,9 +1120,9 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
         min_sl = round(price * (1 + MIN_SL_PCT), 8)
         if sl < min_sl:
             sl = min_sl  # widen SL to minimum distance
-        tp1 = round(price - atr * TP1_MULT, 8)
-        tp2 = round(price - atr * TP2_MULT, 8)
-        tp3 = round(price - atr * _tp3_mult, 8)
+        tp1 = round(price - atr * TP1_MULT,  8)
+        tp2 = round(price - atr * _tp2_mult,  8)
+        tp3 = round(price - atr * _tp3_mult,  8)
 
     risk   = abs(price - sl)
     reward = abs(tp2 - price)
