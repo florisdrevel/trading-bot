@@ -97,7 +97,8 @@ CORR_GROUPS = [
     {"BTC", "ETH", "BNB", "SOL", "AVAX", "ARB", "OP", "MATIC"},   # large cap L1/L2
     {"DOGE", "SHIB", "PEPE", "BONK", "FLOKI", "WIF", "TRUMP"},     # meme coins
     {"LINK", "UNI", "AAVE", "CRV", "MKR", "ENA"},                  # DeFi
-    {"FET", "RENDER", "TAO", "WLD", "NEAR"},                        # AI tokens
+    {"FET", "RENDER", "WLD"},                                        # AI inference tokens
+    {"TAO", "NEAR"},                                                   # AI infrastructure
 ]
 MIN_RR           = 2.0        # Minimum 2:1 R/R — only asymmetric setups
 
