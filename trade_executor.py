@@ -643,7 +643,14 @@ class TradeExecutor:
             self.client.set_leverage(symbol, leverage, hold_side)
             time.sleep(0.3)
 
-            # Step 2: Market order entry — clean and immediate
+            # Step 2: Pullback entry — wait up to 2 min for 0.2% better price
+            # Entering on breakout candles = chasing. Small wait = better avg fill.
+            _target = entry * (0.998 if direction == "LONG" else 1.002)
+            for _w in range(2):
+                _cur = self.client.get_price(symbol)
+                if direction == "LONG"  and _cur <= _target: break
+                if direction == "SHORT" and _cur >= _target: break
+                time.sleep(60)
             entry_side = "buy" if direction == "LONG" else "sell"
             oid        = _client_oid("entry")
             order      = self.client.place_market_order(
