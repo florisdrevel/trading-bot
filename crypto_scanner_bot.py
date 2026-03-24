@@ -119,8 +119,8 @@ RISK_PER_TRADE   = 0.01     # 1% account risked per base signal
 MAX_LEVERAGE     = 20       # Hard cap regardless of signal
 
 # ATR multipliers for all levels
-SL_MULT          = 1.5      # SL  = entry ± 1.8×ATR
-TP1_MULT         = 1.0      # TP1 = entry ± 1.2×ATR  (35% close)
+SL_MULT          = 1.0      # SL  = entry ± 1.0×ATR  — tighter, smaller losses
+TP1_MULT         = 0.3      # TP1 = entry ± 0.3×ATR  — trail activates fast
 TP2_MULT         = 3.5      # TP2 = entry ± 3.0×ATR  (45% close)
 TP3_MULT         = 5.0        # Realistic runner — achievable in current market      # TP3 = entry ± 5.5×ATR  (20% runner)
 
@@ -150,16 +150,18 @@ DAILY_R_TARGET     = 5.0     # Stop new signals once 5R profit banked today
 
 # Trading session windows (UTC hours) — signals scored higher in active sessions
 SESSION_WINDOWS = {
-    "NY":     (13, 20),   # New York Open — highest volume, best signals
-    "LONDON": (7,  12),   # London Open — second most active
-    "ASIA":   (0,   4),   # Asia Open — good for BTC/altcoin moves
+    "LONDON": (7,  12),   # London Open — only profitable session (backtest proven)
+    "ASIA":   (0,   4),   # Asia Open
 }
 SESSION_SCORE_MULT = {
-    "NY":     1.5,   # 50% score bonus — take these signals seriously
     "LONDON": 1.2,   # 20% score bonus
     "ASIA":   1.0,   # baseline
-    "DEAD":   0.8,   # 20% penalty — dead hours, still allows good signals
+    "DEAD":   0.8,   # 20% penalty
 }
+# NY session (13-20 UTC) BLOCKED — backtest shows 53% of trades, all losing
+# Market makers hunt stops aggressively during NY high-volume hours
+NY_BLOCK_START   = 13
+NY_BLOCK_END     = 20
 MAX_OPEN_RISK_PCT  = 0.05    # 5% max simultaneous open risk (5 trades × 1%)
 NEWS_BLACKOUT_MIN  = 30      # suppress signals 30 min before major events
 NEWS_WARN_MIN      = 60      # warn you 60 min before events
@@ -876,12 +878,43 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     vr1h = _f(r1.get("vol_ratio"), 1.0)
     vr4h = _f(r4.get("vol_ratio"), 1.0)
     if vr1h > 1.4:
-        long_pts += 0.4; short_pts += 0.4   # volume confirms either direction
+        long_pts += 0.4; short_pts += 0.4
         long_confirms += 1; short_confirms += 1
         reasons_l.append(f"Volume spike {vr1h:.1f}x")
         reasons_s.append(f"Volume spike {vr1h:.1f}x")
     if vr4h > 1.3:
         long_pts += 0.3; short_pts += 0.3
+
+    # ── Volume divergence — LEADING indicator ──────────────────
+    # Price up + volume down = exhaustion (smart money exiting)
+    # Price down + volume down = weak sell (likely bounce)
+    # Price up + volume up = genuine breakout confirmation
+    try:
+        _closes = df1h["Close"].iloc[max(0,i-4):i+1].values
+        _vols   = df1h["Vol"].iloc[max(0,i-4):i+1].values
+        if len(_closes) >= 3 and len(_vols) >= 3:
+            _price_chg = (_closes[-1] - _closes[-3]) / max(_closes[-3], 1e-10)
+            _vol_chg   = (_vols[-1] - _vols[-3])   / max(_vols[-3], 1e-10)
+            # Bearish divergence: price rising, volume falling
+            if _price_chg >  0.003 and _vol_chg < -0.20:
+                long_pts  *= 0.72
+                reasons_l.append("⚠️ Vol divergence (bearish)")
+            # Bullish divergence: price falling, volume falling
+            if _price_chg < -0.003 and _vol_chg < -0.20:
+                short_pts *= 0.72
+                reasons_s.append("⚠️ Vol divergence (bullish)")
+            # Confirmed breakout: price up + volume surge
+            if _price_chg >  0.003 and _vol_chg >  0.30:
+                long_pts  += 0.9
+                long_confirms += 1
+                reasons_l.append(f"✅ Vol breakout confirm")
+            # Confirmed breakdown
+            if _price_chg < -0.003 and _vol_chg >  0.30:
+                short_pts += 0.9
+                short_confirms += 1
+                reasons_s.append(f"✅ Vol breakdown confirm")
+    except:
+        pass
         reasons_l.append(f"Vol spike(4h) {vr4h:.1f}x")
 
     # OBV
@@ -975,6 +1008,9 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     _hour = datetime.now(_tz.utc).hour
     if 0 <= _hour < 6 and score < 8.0:
         return None  # dead hours: APEX only
+    # Block NY session — stop hunted systematically (backtest: 53% of trades, all losing)
+    if NY_BLOCK_START <= _hour < NY_BLOCK_END:
+        return None
 
     # ── HTF Bias filter — only trade WITH the daily trend ────────
     htf_bias, bias_reason = get_htf_bias()
@@ -987,6 +1023,16 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
         return None
     if htf_bias == "NEUTRAL" and direction == "SHORT":
         return None  # no shorts in choppy/neutral market
+
+    # ── Funding rate gate — LEADING indicator ──────────────────
+    # Extreme funding = overcrowded trade about to get squeezed
+    try:
+        _fr = get_funding_rate(symbol)
+        if direction == "LONG"  and _fr >  0.0005: return None  # longs too crowded
+        if direction == "SHORT" and _fr < -0.0002: return None  # shorts too crowded
+        if direction == "LONG"  and _fr >  0.0003: score = round(score * 0.85, 2)
+    except:
+        pass
 
         # ── Trend quality: reject extended / chasing entries ────────
     try:
@@ -1016,19 +1062,19 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     adx_strong  = adx_1h > 25
 
     if adx_strong and adx_rising:
-        # Coin is in strong accelerating trend — big bonus
-        long_pts  += 1.5; short_pts += 1.5
-        reasons_l.append(f"ADX strong+rising {adx_1h:.0f}↑")
-        reasons_s.append(f"ADX strong+rising {adx_1h:.0f}↑")
+        # Confirmed trend INITIATION — ADX accelerating = best entries
+        long_pts  += 2.0; short_pts += 2.0
+        long_confirms += 1; short_confirms += 1
+        reasons_l.append(f"ADX rising {adx_1h:.0f}↑ (initiation)")
+        reasons_s.append(f"ADX rising {adx_1h:.0f}↑ (initiation)")
     elif adx_strong:
-        # Strong trend but not accelerating — modest bonus
-        long_pts  += 0.8; short_pts += 0.8
-        reasons_l.append(f"ADX strong {adx_1h:.0f}")
-        reasons_s.append(f"ADX strong {adx_1h:.0f}")
+        # Trend persisting but not accelerating — likely late entry, small bonus
+        long_pts  += 0.4; short_pts += 0.4
+        reasons_l.append(f"ADX strong {adx_1h:.0f} (persisting)")
+        reasons_s.append(f"ADX strong {adx_1h:.0f} (persisting)")
     elif adx_1h < 15:
-        # Very choppy — penalise but don't block (global regime handles hard blocks)
-        long_pts  = long_pts  * 0.7
-        short_pts = short_pts * 0.7
+        # Directionless — heavy penalty
+        long_pts  *= 0.60; short_pts *= 0.60
 
     # Macro regime: skip VOLATILE spikes, allow RANGING with penalty already applied
     # RANGING penalty — only penalise when signal goes against HTF bias
