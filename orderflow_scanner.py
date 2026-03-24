@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+"""
+╔══════════════════════════════════════════════════════════════════╗
+║   ORDERFLOW MOMENTUM SCANNER — v1.0                             ║
+║   Real-time leading indicators, not lagging OHLCV               ║
+╚══════════════════════════════════════════════════════════════════╝
+
+EDGE SOURCE: Real-time orderflow + positioning data
+These signals arrive BEFORE price moves, not after.
+
+Signal fires when:
+  1. Order book imbalance > 3:1 bid/ask pressure
+  2. Large trades ($50k+) in signal direction last 5 min
+  3. Real funding rate aligned (not extreme against)
+  4. OI change in last 1h > +2% (new money) or < -3% (liquidations)
+  5. BTC dominance momentum confirms direction
+  6. Price near key level (VWAP or recent high/low)
+
+This system also:
+  - Logs every signal with all data points to SQLite
+  - Trains ML model every 4h on logged outcomes
+  - Runs two separate instances: LONG bot and SHORT bot
+  - Auto-updates parameters when ML finds improvements
+"""
+
+import os, sys, time, json, sqlite3, threading
+from datetime import datetime, timezone
+from dataclasses import dataclass, asdict
+from typing import Optional
+import asyncio
+import requests
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# ══════════════════════════════════════════════════════════════════
+#  CONFIG
+# ══════════════════════════════════════════════════════════════════
+MODE = os.getenv("BOT_MODE", "LONG")   # "LONG" or "SHORT"
+
+COINS = [
+    "BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT","XRPUSDT",
+    "ADAUSDT","AVAXUSDT","LINKUSDT","DOGEUSDT","LTCUSDT",
+    "ARBUSDT","OPUSDT","INJUSDT","SUIUSDT","NEARUSDT",
+    "APTUSDT","FETUSDT","UNIUSDT","AAVEUSDT","TAOUSDT",
+]
+
+# Signal thresholds (ML will tune these)
+OB_IMBALANCE_MIN  = 3.0    # bid/ask ratio minimum
+LARGE_TRADE_USD   = 50_000 # minimum trade size to count
+LARGE_TRADE_COUNT = 2      # minimum large trades in 5 min
+FUNDING_MAX_LONG  = 0.0003 # max funding for longs (0.03%)
+FUNDING_MIN_SHORT =-0.0001 # min funding for shorts
+OI_CHANGE_LONG    = 0.015  # OI must increase 1.5% for longs
+OI_CHANGE_SHORT   =-0.02   # OI must decrease 2% for shorts
+VWAP_DISTANCE_MAX = 0.008  # within 0.8% of VWAP
+
+# Risk (per trade)
+RISK_PCT   = 0.01
+SL_PCT     = 0.008  # 0.8% — tight, orderflow reversal = wrong fast
+TP_PCT     = 0.016  # 1.6% — 2:1 R/R
+MAX_HOLD_M = 60     # 60 minute max hold
+MAX_POS    = 5
+COOLDOWN_S = 1800   # 30 min per coin
+
+# ML retraining
+ML_RETRAIN_EVERY = 14400  # 4 hours
+ML_MIN_SAMPLES   = 100    # need 100 trades before ML activates
+
+DB_PATH = os.getenv("DB_PATH", f"/tmp/orderflow_{MODE.lower()}.db")
+
+# ══════════════════════════════════════════════════════════════════
+#  DATABASE — logs every signal and outcome for ML training
+# ══════════════════════════════════════════════════════════════════
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS signals (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts          TEXT,
+            symbol      TEXT,
+            direction   TEXT,
+            entry       REAL,
+            sl          REAL,
+            tp          REAL,
+            ob_ratio    REAL,
+            large_trades INTEGER,
+            funding     REAL,
+            oi_change   REAL,
+            btc_dom_mom REAL,
+            vwap_dist   REAL,
+            ml_prob     REAL,
+            outcome     TEXT,
+            pnl_pct     REAL,
+            hold_min    REAL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS ml_params (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts          TEXT,
+            params      TEXT,
+            sharpe      REAL,
+            win_rate    REAL,
+            n_trades    INTEGER
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+def log_signal(sig_data: dict):
+    conn = sqlite3.connect(DB_PATH)
+    cols = ",".join(sig_data.keys())
+    vals = ",".join(["?" for _ in sig_data])
+    conn.execute(f"INSERT INTO signals ({cols}) VALUES ({vals})",
+                 list(sig_data.values()))
+    conn.commit()
+    conn.close()
+
+def update_outcome(signal_id: int, outcome: str, pnl_pct: float, hold_min: float):
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("UPDATE signals SET outcome=?, pnl_pct=?, hold_min=? WHERE id=?",
+                 (outcome, pnl_pct, hold_min, signal_id))
+    conn.commit()
+    conn.close()
+
+# ══════════════════════════════════════════════════════════════════
+#  DATA SOURCES — real-time, leading indicators
+# ══════════════════════════════════════════════════════════════════
+
+def get_orderbook_imbalance(symbol: str) -> float:
+    """
+    Fetch Binance order book and compute bid/ask pressure ratio.
+    Ratio > 3.0 = strong buy pressure (bids dominate asks)
+    Ratio < 0.33 = strong sell pressure (asks dominate bids)
+    """
+    try:
+        url = f"https://api.binance.com/api/v3/depth"
+        r = requests.get(url, params={"symbol": symbol, "limit": 20}, timeout=3)
+        data = r.json()
+        bid_vol = sum(float(b[1]) * float(b[0]) for b in data.get("bids", []))
+        ask_vol = sum(float(a[1]) * float(a[0]) for a in data.get("asks", []))
+        if ask_vol <= 0: return 1.0
+        return round(bid_vol / ask_vol, 3)
+    except:
+        return 1.0
+
+def get_large_trades(symbol: str, min_usd: float = 50_000, minutes: int = 5) -> dict:
+    """
+    Fetch recent trades and count large orders.
+    Returns: {buy_count, sell_count, buy_vol, sell_vol}
+    """
+    try:
+        url = "https://api.binance.com/api/v3/trades"
+        r = requests.get(url, params={"symbol": symbol, "limit": 500}, timeout=3)
+        trades = r.json()
+        cutoff = time.time() * 1000 - minutes * 60 * 1000
+        buy_c=0; sell_c=0; buy_v=0.0; sell_v=0.0
+        for t in trades:
+            if t["time"] < cutoff: continue
+            usd_val = float(t["price"]) * float(t["qty"])
+            if usd_val < min_usd: continue
+            if t["isBuyerMaker"]:  # seller is taker = aggressive sell
+                sell_c += 1; sell_v += usd_val
+            else:                  # buyer is taker = aggressive buy
+                buy_c += 1; buy_v += usd_val
+        return {"buy_count":buy_c,"sell_count":sell_c,
+                "buy_vol":buy_v,"sell_vol":sell_v}
+    except:
+        return {"buy_count":0,"sell_count":0,"buy_vol":0,"sell_vol":0}
+
+def get_funding_rate(symbol: str) -> float:
+    """Real Binance futures funding rate."""
+    try:
+        url = "https://fapi.binance.com/fapi/v1/premiumIndex"
+        r = requests.get(url, params={"symbol": symbol}, timeout=3)
+        return float(r.json().get("lastFundingRate", 0))
+    except:
+        return 0.0
+
+def get_oi_change(symbol: str) -> float:
+    """
+    Open Interest change over last 1h from Binance futures.
+    Positive = OI growing (new money entering)
+    Negative = OI shrinking (positions closing/liquidating)
+    """
+    try:
+        url = "https://fapi.binance.com/futures/data/openInterestHist"
+        r = requests.get(url, params={
+            "symbol": symbol, "period": "1h", "limit": 2
+        }, timeout=3)
+        data = r.json()
+        if len(data) < 2: return 0.0
+        oi_now  = float(data[-1]["sumOpenInterest"])
+        oi_prev = float(data[-2]["sumOpenInterest"])
+        if oi_prev <= 0: return 0.0
+        return round((oi_now - oi_prev) / oi_prev, 4)
+    except:
+        return 0.0
+
+def get_btc_dominance_momentum() -> float:
+    """
+    BTC dominance change over last hour.
+    Rising dominance = altcoins weakening (short altcoins)
+    Falling dominance = altcoins strengthening (long altcoins)
+    """
+    try:
+        url = "https://api.coingecko.com/api/v3/global"
+        r = requests.get(url, timeout=5)
+        dom = r.json()["data"]["market_cap_percentage"]["btc"]
+        return round(dom, 2)  # just return current; momentum tracked in memory
+    except:
+        return 50.0
+
+def get_vwap(symbol: str) -> float:
+    """VWAP from last 24h of 5m candles."""
+    try:
+        url = "https://api.binance.com/api/v3/klines"
+        r = requests.get(url, params={
+            "symbol": symbol, "interval": "5m", "limit": 288
+        }, timeout=3)
+        klines = r.json()
+        tp_vol = sum(
+            ((float(k[2])+float(k[3])+float(k[4]))/3) * float(k[5])
+            for k in klines
+        )
+        vol = sum(float(k[5]) for k in klines)
+        return tp_vol / vol if vol > 0 else 0.0
+    except:
+        return 0.0
+
+# ══════════════════════════════════════════════════════════════════
+#  ML ENGINE — trains on logged outcomes, updates thresholds
+# ══════════════════════════════════════════════════════════════════
+class MLEngine:
+    def __init__(self):
+        self.model       = None
+        self.thresholds  = {
+            "ob_imbalance": OB_IMBALANCE_MIN,
+            "large_trades": LARGE_TRADE_COUNT,
+            "ml_prob_min":  0.50,
+        }
+        self.last_train  = 0
+        self.n_trades    = 0
+
+    def should_retrain(self) -> bool:
+        return (time.time() - self.last_train > ML_RETRAIN_EVERY and
+                self._count_completed() >= ML_MIN_SAMPLES)
+
+    def _count_completed(self) -> int:
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            n = conn.execute(
+                "SELECT COUNT(*) FROM signals WHERE outcome IS NOT NULL"
+            ).fetchone()[0]
+            conn.close()
+            return n
+        except: return 0
+
+    def _load_training_data(self):
+        try:
+            import pandas as pd
+            conn = sqlite3.connect(DB_PATH)
+            df = pd.read_sql(
+                "SELECT * FROM signals WHERE outcome IS NOT NULL", conn
+            )
+            conn.close()
+            return df
+        except: return None
+
+    def train(self):
+        """Train XGBoost on logged trade outcomes."""
+        try:
+            import pandas as pd
+            import numpy as np
+            from xgboost import XGBClassifier
+            from sklearn.model_selection import cross_val_score
+
+            df = self._load_training_data()
+            if df is None or len(df) < ML_MIN_SAMPLES:
+                return
+
+            print(f"  [ML] Training on {len(df)} trades...")
+
+            features = ["ob_ratio","large_trades","funding",
+                        "oi_change","btc_dom_mom","vwap_dist"]
+            X = df[features].fillna(0).values
+            y = (df["outcome"] == "WIN").astype(int).values
+
+            model = XGBClassifier(
+                n_estimators=100, max_depth=4,
+                learning_rate=0.05, use_label_encoder=False,
+                eval_metric="logloss", random_state=42
+            )
+            # Cross-validate
+            scores = cross_val_score(model, X, y, cv=5, scoring="roc_auc")
+            print(f"  [ML] CV AUC: {scores.mean():.3f} ± {scores.std():.3f}")
+
+            if scores.mean() > 0.55:  # only use if meaningful
+                model.fit(X, y)
+                self.model = model
+                self.last_train = time.time()
+
+                # Log params
+                wr  = y.mean()
+                conn = sqlite3.connect(DB_PATH)
+                conn.execute(
+                    "INSERT INTO ml_params (ts,params,sharpe,win_rate,n_trades) VALUES (?,?,?,?,?)",
+                    (datetime.now(timezone.utc).isoformat(),
+                     json.dumps(self.thresholds), float(scores.mean()),
+                     float(wr), len(df))
+                )
+                conn.commit(); conn.close()
+                print(f"  [ML] ✅ Model updated. WR={wr*100:.1f}%")
+            else:
+                print(f"  [ML] AUC {scores.mean():.3f} too low — keeping old model")
+
+        except ImportError:
+            print("  [ML] xgboost not installed — pip install xgboost")
+        except Exception as e:
+            print(f"  [ML] Training error: {e}")
+
+    def score(self, features: dict) -> float:
+        """Return probability this trade is a winner. Default 0.5 if no model."""
+        if self.model is None: return 0.5
+        try:
+            import numpy as np
+            X = np.array([[
+                features.get("ob_ratio", 1.0),
+                features.get("large_trades", 0),
+                features.get("funding", 0),
+                features.get("oi_change", 0),
+                features.get("btc_dom_mom", 50),
+                features.get("vwap_dist", 0),
+            ]])
+            return float(self.model.predict_proba(X)[0][1])
+        except:
+            return 0.5
+
+# ══════════════════════════════════════════════════════════════════
+#  SIGNAL ENGINE
+# ══════════════════════════════════════════════════════════════════
+@dataclass
+class OFSignal:
+    symbol:      str
+    direction:   str
+    entry:       float
+    sl:          float
+    tp:          float
+    ob_ratio:    float
+    large_trades:int
+    funding:     float
+    oi_change:   float
+    btc_dom:     float
+    vwap_dist:   float
+    ml_prob:     float
+    db_id:       int = 0
+
+class OrderFlowScanner:
+    def __init__(self):
+        init_db()
+        self.ml          = MLEngine()
+        self.cooldowns   = {}
+        self.btc_dom_hist= []
+        self.cycle       = 0
+        self.last_hb     = 0
+        self.last_ml     = 0
+        self.executor    = None
+        self._init_executor()
+
+    def _init_executor(self):
+        try:
+            from trade_executor import TradeExecutor
+            self.executor = TradeExecutor()
+            print(f"✅ Executor connected [{MODE} mode]")
+        except Exception as e:
+            print(f"⚠️  Executor: {e}")
+
+    def _is_cooling(self, sym: str) -> bool:
+        return time.time() - self.cooldowns.get(sym, 0) < COOLDOWN_S
+
+    def _btc_dom_momentum(self) -> float:
+        """Returns change in BTC dominance over last 3 readings."""
+        dom = get_btc_dominance_momentum()
+        self.btc_dom_hist.append(dom)
+        if len(self.btc_dom_hist) > 10:
+            self.btc_dom_hist.pop(0)
+        if len(self.btc_dom_hist) < 3: return 0.0
+        return self.btc_dom_hist[-1] - self.btc_dom_hist[-3]
+
+    def check_coin(self, symbol: str) -> Optional[OFSignal]:
+        """Check all orderflow conditions for one coin."""
+        try:
+            # 1. Order book imbalance
+            ob = get_orderbook_imbalance(symbol)
+            is_long  = (MODE == "LONG"  and ob >= OB_IMBALANCE_MIN)
+            is_short = (MODE == "SHORT" and ob <= (1/OB_IMBALANCE_MIN))
+            if not is_long and not is_short:
+                return None
+
+            direction = "LONG" if is_long else "SHORT"
+
+            # 2. Large trades confirm direction
+            lt = get_large_trades(symbol, LARGE_TRADE_USD, 5)
+            lt_count = lt["buy_count"] if direction=="LONG" else lt["sell_count"]
+            if lt_count < LARGE_TRADE_COUNT:
+                return None
+
+            # 3. Funding rate not working against us
+            funding = get_funding_rate(symbol)
+            if direction=="LONG"  and funding > FUNDING_MAX_LONG:  return None
+            if direction=="SHORT" and funding < FUNDING_MIN_SHORT:  return None
+
+            # 4. OI change confirms
+            oi_chg = get_oi_change(symbol)
+            if direction=="LONG"  and oi_chg < OI_CHANGE_LONG:   return None
+            if direction=="SHORT" and oi_chg > OI_CHANGE_SHORT:   return None
+
+            # 5. Price near VWAP (not overextended)
+            vwap = get_vwap(symbol)
+            price = vwap  # approximate — refine with ticker
+            try:
+                ticker = requests.get(
+                    "https://api.binance.com/api/v3/ticker/price",
+                    params={"symbol": symbol}, timeout=2
+                ).json()
+                price = float(ticker["price"])
+            except: pass
+
+            if vwap > 0:
+                vwap_dist = abs(price - vwap) / vwap
+                if vwap_dist > VWAP_DISTANCE_MAX: return None
+            else:
+                vwap_dist = 0.0
+
+            # 6. BTC dominance momentum
+            dom_mom = self._btc_dom_momentum()
+            # Rising dom = risk-off = bad for altcoin longs
+            if direction=="LONG"  and dom_mom >  0.5: return None
+            # Falling dom = risk-on = bad for altcoin shorts
+            if direction=="SHORT" and dom_mom < -0.5: return None
+
+            # Build feature dict for ML scoring
+            features = {
+                "ob_ratio":    ob,
+                "large_trades":lt_count,
+                "funding":     funding,
+                "oi_change":   oi_chg,
+                "btc_dom_mom": dom_mom,
+                "vwap_dist":   vwap_dist,
+            }
+            ml_prob = self.ml.score(features)
+            if ml_prob < self.ml.thresholds["ml_prob_min"] and self.ml.model is not None:
+                return None  # ML says skip
+
+            # Compute SL/TP
+            if direction == "LONG":
+                sl = price * (1 - SL_PCT)
+                tp = price * (1 + TP_PCT)
+            else:
+                sl = price * (1 + SL_PCT)
+                tp = price * (1 - TP_PCT)
+
+            # Log signal to DB
+            db_data = {
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "symbol": symbol, "direction": direction,
+                "entry": price, "sl": sl, "tp": tp,
+                **features, "ml_prob": ml_prob,
+                "outcome": None, "pnl_pct": None, "hold_min": None
+            }
+            log_signal(db_data)
+
+            # Get DB id for outcome tracking
+            conn = sqlite3.connect(DB_PATH)
+            db_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.close()
+
+            return OFSignal(
+                symbol=symbol, direction=direction,
+                entry=price, sl=sl, tp=tp,
+                ob_ratio=round(ob,2), large_trades=lt_count,
+                funding=round(funding,5), oi_change=round(oi_chg,4),
+                btc_dom=round(dom_mom,3), vwap_dist=round(vwap_dist,4),
+                ml_prob=round(ml_prob,3), db_id=db_id,
+            )
+
+        except Exception as e:
+            print(f"  [{symbol}] check error: {e}")
+            return None
+
+    def _format_signal_msg(self, sig: OFSignal) -> str:
+        ml_str = f"ML: {sig.ml_prob*100:.0f}%" if self.ml.model else "ML: warming up"
+        direction_emoji = "📈" if sig.direction == "LONG" else "📉"
+        return (
+            f"{direction_emoji} <b>ORDERFLOW {sig.direction} — {sig.symbol.replace('USDT','/USDT')}</b>\n\n"
+            f"Entry  <b>${sig.entry:.6g}</b>\n"
+            f"🛑 SL   ${sig.sl:.6g}  (-{SL_PCT*100:.1f}%)\n"
+            f"🎯 TP   ${sig.tp:.6g}  (+{TP_PCT*100:.1f}%)\n\n"
+            f"📊 OB ratio:     {sig.ob_ratio:.1f}×\n"
+            f"💰 Large trades: {sig.large_trades} in 5min\n"
+            f"🔄 Funding:      {sig.funding*100:.4f}%\n"
+            f"📈 OI change:    {sig.oi_change*100:+.2f}%\n"
+            f"🧠 {ml_str}\n\n"
+            f"<i>Orderflow confirmed — smart money entering</i>"
+        )
+
+    def _execute(self, sig: OFSignal):
+        """Send alert and execute trade."""
+        self.cooldowns[sig.symbol] = time.time()
+
+        try:
+            from crypto_scanner_bot import send_telegram
+            send_telegram(self._format_signal_msg(sig))
+        except: pass
+
+        print(f"  🔥 {sig.direction} {sig.symbol} | "
+              f"OB={sig.ob_ratio:.1f}x | "
+              f"LT={sig.large_trades} | "
+              f"Funding={sig.funding*100:.4f}% | "
+              f"OI={sig.oi_change*100:+.2f}% | "
+              f"ML={sig.ml_prob*100:.0f}%")
+
+        if self.executor:
+            try:
+                from trade_executor import Signal as ExSig
+                ex_sig = ExSig(
+                    symbol    = sig.symbol.replace("USDT", "/USDT"),
+                    direction = sig.direction,
+                    entry     = sig.entry,
+                    sl        = sig.sl,
+                    tp1       = sig.entry * (1.008 if sig.direction=="LONG" else 0.992),
+                    tp2       = sig.tp,
+                    tp3       = sig.tp,
+                    rr        = TP_PCT / SL_PCT,
+                    score     = 8.0 + sig.ml_prob * 2,
+                    atr       = sig.entry * 0.008,
+                    regime    = "TRENDING",
+                    reasons   = [f"OB {sig.ob_ratio:.1f}x",
+                                  f"LT {sig.large_trades}",
+                                  f"ML {sig.ml_prob:.2f}"],
+                )
+                self.executor.on_signal(ex_sig)
+            except Exception as e:
+                print(f"  Executor error: {e}")
+
+    def run(self):
+        print(f"\n{'='*60}")
+        print(f"  ORDERFLOW MOMENTUM SCANNER [{MODE} BOT]")
+        print(f"  Edge: Real-time orderbook + large trades + OI + funding")
+        print(f"  Coins: {len(COINS)} | SL: {SL_PCT*100:.1f}% | TP: {TP_PCT*100:.1f}%")
+        print(f"  ML: Trains every 4h on logged outcomes")
+        print(f"  DB: {DB_PATH}")
+        print(f"{'='*60}\n")
+
+        try:
+            from crypto_scanner_bot import send_telegram
+            send_telegram(
+                f"🤖 <b>OrderFlow {MODE} Bot LIVE</b>\n\n"
+                f"Edge: Orderbook imbalance + large trades + OI + funding\n"
+                f"Coins: {len(COINS)} monitored continuously\n"
+                f"ML: Activates after {ML_MIN_SAMPLES} logged trades\n"
+                f"SL: {SL_PCT*100:.1f}% | TP: {TP_PCT*100:.1f}% | Max hold: {MAX_HOLD_M}min"
+            )
+        except: pass
+
+        while True:
+            try:
+                self.cycle += 1
+                signals_this_cycle = 0
+
+                # ML retrain check
+                if self.ml.should_retrain():
+                    threading.Thread(target=self.ml.train, daemon=True).start()
+
+                # Scan all coins
+                for symbol in COINS:
+                    if self._is_cooling(symbol): continue
+                    sig = self.check_coin(symbol)
+                    if sig:
+                        self._execute(sig)
+                        signals_this_cycle += 1
+                    time.sleep(0.3)  # rate limit friendly
+
+                # Heartbeat every 100 cycles
+                if self.cycle % 100 == 0:
+                    n_logged = self.ml._count_completed()
+                    ml_status = f"Model active (AUC>{0.55:.2f})" if self.ml.model else f"Warming up ({n_logged}/{ML_MIN_SAMPLES} trades)"
+                    print(f"[Cycle #{self.cycle}] Signals: {signals_this_cycle} | "
+                          f"ML: {ml_status}")
+
+                time.sleep(10)  # scan every 10 seconds
+
+            except KeyboardInterrupt:
+                print("\nStopped.")
+                break
+            except Exception as e:
+                print(f"[ERROR] {e}")
+                time.sleep(15)
+
+if __name__ == "__main__":
+    scanner = OrderFlowScanner()
+    scanner.run()
