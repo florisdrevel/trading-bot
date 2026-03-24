@@ -1034,22 +1034,6 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     # With-trend signals get mild penalty only (0.85x)
     # Counter-trend signals already blocked by bias filter above
     # This prevents 100% filter rate in downtrend/ranging markets
-    htf_bias_now, _ = get_htf_bias()
-    signal_with_trend = (
-        (direction == "LONG"  and htf_bias_now in ("LONG",  "NEUTRAL")) or
-        (direction == "SHORT" and htf_bias_now in ("SHORT", "NEUTRAL"))
-    )
-    if regime == "VOLATILE" and atr_mult > 2.5:
-        return None  # hard-block extreme volatility
-    elif regime == "RANGING" and 0 <= _hour < 6:
-        return None  # no RANGING trades during dead hours (00-06 UTC)
-    elif regime == "RANGING" and signal_with_trend:
-        score_regime_mult = 0.78  # stronger penalty — ranging market reduces edge
-    elif regime == "RANGING" and not signal_with_trend:
-        score_regime_mult = 0.65  # strong penalty — counter-trend
-    else:
-        score_regime_mult = 1.0   # TRENDING regime — no penalty
-
     reasons.append(f"Regime: {regime} ADX={adx:.0f}")
 
     # ── ATR-based levels ──
@@ -1061,6 +1045,13 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     # TRENDING (ADX>25): full 5x ATR runner
     # RANGING  (ADX<20): no runner — exit fully at TP2
     # VOLATILE (ATR spike): smaller 3x ATR runner
+    # signal_with_trend: is this signal aligned with HTF bias?
+    _htf_bias_now, _ = get_htf_bias()
+    signal_with_trend = (
+        (direction == "LONG"  and _htf_bias_now in ("LONG",  "NEUTRAL")) or
+        (direction == "SHORT" and _htf_bias_now in ("SHORT", "NEUTRAL"))
+    )
+
     _tp3_mult = TP3_MULT
     _tp2_mult = TP2_MULT  # default — overridden for RANGING below
     if regime == "RANGING" and 0 <= _hour < 6:
