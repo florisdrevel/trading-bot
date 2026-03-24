@@ -972,8 +972,8 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     # Night session gate: 00:00-06:00 UTC → only score ≥ 6.5
     from datetime import datetime, timezone as _tz
     _hour = datetime.now(_tz.utc).hour
-    if 0 <= _hour < 6 and score < 6.5:
-        return None
+    if 0 <= _hour < 6 and score < 8.0:
+        return None  # dead hours: APEX only
 
     # ── HTF Bias filter — only trade WITH the daily trend ────────
     htf_bias, bias_reason = get_htf_bias()
@@ -1041,10 +1041,12 @@ def score_symbol(symbol: str, df1h: pd.DataFrame, df4h: pd.DataFrame, df1d: pd.D
     )
     if regime == "VOLATILE" and atr_mult > 2.5:
         return None  # hard-block extreme volatility
+    elif regime == "RANGING" and 0 <= _hour < 6:
+        return None  # no RANGING trades during dead hours (00-06 UTC)
     elif regime == "RANGING" and signal_with_trend:
         score_regime_mult = 0.85  # mild penalty — trending coin in ranging BTC
     elif regime == "RANGING" and not signal_with_trend:
-        score_regime_mult = 0.65  # strong penalty — counter-trend (rare, bias filter catches most)
+        score_regime_mult = 0.65  # strong penalty — counter-trend
     else:
         score_regime_mult = 1.0   # TRENDING regime — no penalty
 
@@ -1962,4 +1964,3 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\nBot stopped.")
         send_telegram("🛑 <b>Scanner stopped by user.</b>")
- 
