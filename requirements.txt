@@ -1,6 +1,5 @@
 ccxt
 pandas==2.2.3
-https://github.com/twopirllc/pandas-ta/archive/refs/heads/development.tar.gz
 requests
 python-dotenv
 numpy
