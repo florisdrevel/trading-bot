@@ -36,12 +36,12 @@ COINS = [
 # OB: lowered from 3.0 → 1.5 to match real observed data (0.39–2.42)
 # For LONG:  ob >= 1.5   (bids dominate by 50%)
 # For SHORT: ob <= 0.667 (asks dominate by 50%)
-OB_IMBALANCE_MIN  = 1.5
+OB_IMBALANCE_MIN  = 2.0   # raised from 1.5 — filters marginal signals
 
 # Large trades: lowered to get data flowing for ML warmup
 # $5k catches real institutional flow on most alts in a 5-min window
-LARGE_TRADE_USD   = 5_000     # was 50_000 → 20_000 → 5_000
-LARGE_TRADE_COUNT = 1         # was 2
+LARGE_TRADE_USD   = 15_000    # raised from 5k — $15k filters noise
+LARGE_TRADE_COUNT = 2         # restored — requires 2 confirming trades
 
 FUNDING_MAX_LONG  = 0.0003
 FUNDING_MIN_SHORT =-0.0001
@@ -54,7 +54,7 @@ TP_PCT     = 0.016
 MAX_HOLD_M = 60
 MAX_POS    = 5
 RISK_PCT   = 0.01
-COOLDOWN_S = 1800
+COOLDOWN_S = 3600  # raised to 60min — prevents rapid re-entry on same coin
 
 ML_RETRAIN_EVERY = 14400
 ML_MIN_SAMPLES   = 100
@@ -413,6 +413,7 @@ class Scanner:
         EXP  = neither hit; mark WIN/LOSS based on final PnL at expiry
         """
         print("  [OutcomeTracker] started")
+        _processing = set()  # guard against concurrent duplicate processing
         while True:
             try:
                 conn = sqlite3.connect(DB_PATH)
@@ -421,8 +422,11 @@ class Scanner:
                     "FROM signals WHERE outcome IS NULL"
                 ).fetchall()
                 conn.close()
+                # Filter out any already being processed this loop
+                open_sigs = [s for s in open_sigs if s[0] not in _processing]
 
                 for sig_id, symbol, direction, entry, sl, tp, ts_str in open_sigs:
+                    _processing.add(sig_id)
                     # Parse age
                     try:
                         ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
@@ -455,18 +459,23 @@ class Scanner:
                     if hit_tp:
                         pnl = TP_PCT if direction == "LONG" else TP_PCT
                         update_outcome(sig_id, "WIN", pnl, age_min)
+                        _processing.discard(sig_id)
                         print(f"  [Outcome] ✅ WIN  {symbol} +{pnl*100:.2f}% in {age_min:.0f}m")
                     elif hit_sl:
                         pnl = -SL_PCT
                         update_outcome(sig_id, "LOSS", pnl, age_min)
+                        _processing.discard(sig_id)
                         print(f"  [Outcome] ❌ LOSS {symbol} {pnl*100:.2f}% in {age_min:.0f}m")
                     elif expired:
-                        # Mark at current price regardless
                         pnl = (price - entry) / entry if direction == "LONG" \
                               else (entry - price) / entry
                         outcome = "WIN" if pnl > 0 else "LOSS"
                         update_outcome(sig_id, outcome, pnl, age_min)
+                        _processing.discard(sig_id)
                         print(f"  [Outcome] ⏱ EXP  {symbol} {outcome} {pnl*100:+.2f}% after {age_min:.0f}m")
+                    else:
+                        # Still open — remove from processing so next loop re-evaluates
+                        _processing.discard(sig_id)
 
             except Exception as e:
                 print(f"  [OutcomeTracker err] {e}")
