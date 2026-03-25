@@ -87,6 +87,63 @@ def tg(msg: str) -> None:
     except Exception as e:
         print(f"[TG error] {e}")
 
+# ── ML Model Integration ─────────────────────────────────────────
+_long_model  = None
+_short_model = None
+
+def _load_ml_models():
+    """Load pre-trained reversal prediction models if available."""
+    global _long_model, _short_model
+    try:
+        import pickle, os
+        base = os.path.dirname(os.path.abspath(__file__))
+        long_path  = os.path.join(base, "models", "long_model.pkl")
+        short_path = os.path.join(base, "models", "short_model.pkl")
+        if os.path.exists(long_path):
+            with open(long_path, "rb") as f:
+                data = pickle.load(f)
+                _long_model = data["model"]
+            print(f"✅ Long ML model loaded ({data['meta']['n_samples']:,} samples)")
+        if os.path.exists(short_path):
+            with open(short_path, "rb") as f:
+                data = pickle.load(f)
+                _short_model = data["model"]
+            print(f"✅ Short ML model loaded ({data['meta']['n_samples']:,} samples)")
+        if not _long_model and not _short_model:
+            print("⚠️  No ML models found — running without ML filter")
+            print("   Train models: python ml_trainer.py")
+    except Exception as e:
+        print(f"⚠️  ML load error: {e}")
+
+def _ml_score(direction: str, features: dict) -> float:
+    """
+    Score a signal using the pre-trained ML model.
+    Returns probability 0-1. Above 0.65 = high conviction.
+    Returns 0.5 if no model loaded (neutral — don't block signal).
+    """
+    model = _long_model if direction == "LONG" else _short_model
+    if model is None:
+        return 0.5  # no model = neutral
+    try:
+        import numpy as np
+        # Feature order must match ml_trainer.py FEATURES list
+        feat_order = [
+            "rsi", "rsi_slope", "rsi_extreme",
+            "atr_ratio",
+            "vol_ratio", "vol_spike", "vol_accel",
+            "dist_ema20", "dist_ema200", "vwap_dist",
+            "body_ratio", "lower_wick_ratio", "upper_wick_ratio", "is_green",
+            "consec_bars",
+            "funding_proxy",
+            "hour", "is_ny", "is_asia", "is_london",
+        ]
+        X = np.array([[features.get(f, 0.0) for f in feat_order]], dtype=np.float32)
+        prob = float(model.predict_proba(X)[0][1])
+        return prob
+    except Exception as e:
+        print(f"  [ML score error] {e}")
+        return 0.5
+
 # ── Signal dataclass (fallback if trade_executor import fails) ───
 try:
     from trade_executor import Signal
@@ -481,9 +538,69 @@ class OrderFlowScanner:
                 "btc_dom_mom": dom_mom,
                 "vwap_dist":   vwap_dist,
             }
-            ml_prob = self.ml.score(features)
+
+            # ── Pre-trained ML reversal model scoring ─────────────
+            # Compute OHLCV-based features for the ML model
+            ml_features = {"vwap_dist": vwap_dist, "funding_proxy": funding,
+                           "hour": datetime.now(timezone.utc).hour}
+            ml_features["is_ny"]    = 1 if 13 <= ml_features["hour"] < 20 else 0
+            ml_features["is_asia"]  = 1 if ml_features["hour"] < 4 else 0
+            ml_features["is_london"]= 1 if 7 <= ml_features["hour"] < 12 else 0
+            # Fetch quick 1h OHLCV features
+            try:
+                r1h = requests.get(
+                    "https://api.binance.com/api/v3/klines",
+                    params={"symbol": symbol, "interval": "1h", "limit": 30},
+                    timeout=3
+                ).json()
+                if r1h and len(r1h) >= 20:
+                    closes = [float(k[4]) for k in r1h]
+                    highs  = [float(k[2]) for k in r1h]
+                    lows   = [float(k[3]) for k in r1h]
+                    vols   = [float(k[5]) for k in r1h]
+                    import numpy as np
+                    c = np.array(closes); h = np.array(highs)
+                    l_arr = np.array(lows); v = np.array(vols)
+                    # RSI
+                    delta = np.diff(c); gain = np.maximum(delta, 0); loss = np.maximum(-delta, 0)
+                    avg_g = np.mean(gain[-14:]); avg_l = np.mean(loss[-14:])
+                    rsi_v = 100 - 100/(1+avg_g/max(avg_l,1e-10))
+                    ml_features["rsi"]       = rsi_v
+                    ml_features["rsi_slope"] = rsi_v - (100 - 100/(1+np.mean(gain[-17:-3])/max(np.mean(loss[-17:-3]),1e-10)))
+                    ml_features["rsi_extreme"]= 1 if rsi_v < 30 or rsi_v > 70 else 0
+                    # ATR ratio
+                    tr = np.maximum(h[1:]-l_arr[1:], np.maximum(abs(h[1:]-c[:-1]), abs(l_arr[1:]-c[:-1])))
+                    atr_now = np.mean(tr[-14:]); atr_ma = np.mean(tr[-28:])
+                    ml_features["atr_ratio"] = atr_now / max(atr_ma, 1e-10)
+                    # Volume
+                    vol_ma = np.mean(v[-20:])
+                    ml_features["vol_ratio"] = v[-1] / max(vol_ma, 1e-10)
+                    ml_features["vol_spike"]  = 1 if ml_features["vol_ratio"] > 2 else 0
+                    ml_features["vol_accel"]  = ml_features["vol_ratio"] / max(np.mean(v[-8:])/max(vol_ma,1e-10), 1e-10)
+                    # EMA distances
+                    ema20 = float(sum(c[-i] * (1-2/21)**i for i in range(20)) / sum((1-2/21)**i for i in range(20)))
+                    ml_features["dist_ema20"]  = (c[-1] - ema20) / max(ema20, 1e-10)
+                    ml_features["dist_ema200"] = ml_features["dist_ema20"] * 0.3  # proxy
+                    # Candle structure
+                    body = abs(closes[-1] - float(r1h[-1][1]))
+                    rng  = highs[-1] - lows[-1]
+                    ml_features["body_ratio"]       = body / max(rng, 1e-10)
+                    ml_features["lower_wick_ratio"] = (min(closes[-1], float(r1h[-1][1])) - lows[-1]) / max(rng, 1e-10)
+                    ml_features["upper_wick_ratio"] = (highs[-1] - max(closes[-1], float(r1h[-1][1]))) / max(rng, 1e-10)
+                    ml_features["is_green"]  = 1 if closes[-1] > float(r1h[-1][1]) else 0
+                    ml_features["consec_bars"]= sum(1 for i in range(1,6) if (closes[-i]-closes[-i-1])*(closes[-1]-closes[-2]) > 0)
+            except: pass
+
+            ml_prob = _ml_score(direction, ml_features)
+
+            # ML gate: skip if below 55% (with model loaded)
+            # Without model: ml_prob = 0.5, gate passes
+            if ml_prob < 0.55 and (_long_model is not None or _short_model is not None):
+                return None
+
+            # Legacy ML engine score (SQLite-based, trains on live outcomes)
             if ml_prob < self.ml.thresholds["ml_prob_min"] and self.ml.model is not None:
-                return None  # ML says skip
+                return None
 
             # Compute SL/TP
             if direction == "LONG":
@@ -522,7 +639,13 @@ class OrderFlowScanner:
             return None
 
     def _format_signal_msg(self, sig: OFSignal) -> str:
-        ml_str = f"ML: {sig.ml_prob*100:.0f}%" if self.ml.model else "ML: warming up"
+        # Show pre-trained ML score if available, else live ML
+        if _long_model is not None or _short_model is not None:
+            ml_str = f"ML reversal: {sig.ml_prob*100:.0f}%"
+        elif self.ml.model:
+            ml_str = f"ML live: {sig.ml_prob*100:.0f}%"
+        else:
+            ml_str = f"ML: warming up ({self.ml._count_completed()}/{ML_MIN_SAMPLES} trades)" 
         direction_emoji = "📈" if sig.direction == "LONG" else "📉"
         return (
             f"{direction_emoji} <b>ORDERFLOW {sig.direction} — {sig.symbol.replace('USDT','/USDT')}</b>\n\n"
