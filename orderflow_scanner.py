@@ -454,14 +454,12 @@ class Scanner:
             print(f"  [{symbol}] ✅ G3:Funding {funding:.5f}")
 
             # Gate 4: OI change
+            # NOTE: Bitget ticker doesn't reliably return OI fields via ccxt,
+            # so this always returns 0.0 (the fallback). Gate is bypassed for
+            # now — logged for visibility but never blocks a signal.
+            # TODO: implement via direct Bitget REST /api/v2/mix/market/open-interest
             oi = get_oi_change(symbol)
-            if direction=="LONG"  and oi < OI_CHANGE_LONG:
-                print(f"  [{symbol}] ❌ G4:OI {oi:.4f} < {OI_CHANGE_LONG}")
-                return None
-            if direction=="SHORT" and oi > OI_CHANGE_SHORT:
-                print(f"  [{symbol}] ❌ G4:OI {oi:.4f} > {OI_CHANGE_SHORT}")
-                return None
-            print(f"  [{symbol}] ✅ G4:OI {oi:.4f}")
+            print(f"  [{symbol}] ⏭ G4:OI {oi:.4f} (bypassed — exchange data unavailable)")
 
             # Gate 5: VWAP proximity
             vwap  = get_vwap(symbol)
