@@ -1,51 +1,22 @@
 #!/usr/bin/env python3
 """
-╔══════════════════════════════════════════════════════════════════╗
-║   ORDERFLOW MOMENTUM SCANNER — v1.0                             ║
-║   Real-time leading indicators, not lagging OHLCV               ║
-╚══════════════════════════════════════════════════════════════════╝
-
-EDGE SOURCE: Real-time orderflow + positioning data
-These signals arrive BEFORE price moves, not after.
-
-Signal fires when:
-  1. Order book imbalance > 3:1 bid/ask pressure
-  2. Large trades ($50k+) in signal direction last 5 min
-  3. Real funding rate aligned (not extreme against)
-  4. OI change in last 1h > +2% (new money) or < -3% (liquidations)
-  5. BTC dominance momentum confirms direction
-  6. Price near key level (VWAP or recent high/low)
-
-This system also:
-  - Logs every signal with all data points to SQLite
-  - Trains ML model every 4h on logged outcomes
-  - Runs two separate instances: LONG bot and SHORT bot
-  - Auto-updates parameters when ML finds improvements
+ORDERFLOW MOMENTUM SCANNER — v2.0
+Uses ccxt for all market data (works on Railway).
+Long bot: BOT_MODE=LONG (default)
+Short bot: BOT_MODE=SHORT
 """
 
 import os, sys, time, json, sqlite3, threading
 from datetime import datetime, timezone
-from dataclasses import dataclass, asdict
-from typing import Optional
-import asyncio
+from dataclasses import dataclass
+import pandas as pd
+import numpy as np
 import requests
+import ccxt
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-# pandas_ta not needed — orderflow uses live API data only
-
-# ══════════════════════════════════════════════════════════════════
-#  CONFIG
-# ══════════════════════════════════════════════════════════════════
-MODE = os.getenv("BOT_MODE", "LONG")   # "LONG" or "SHORT"
-
-# ccxt Bitget client for market data (public, no auth needed)
-import ccxt as _ccxt
-_exchange = _ccxt.bitget({
-    "enableRateLimit": True,
-    "options": {"defaultType": "swap"},
-    "timeout": 10000,
-})
+# ── Config ────────────────────────────────────────────────────────
+MODE    = os.getenv("BOT_MODE", "LONG")
+VERBOSE = os.getenv("VERBOSE", "0") == "1"
 
 COINS = [
     "BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT","XRPUSDT",
@@ -54,215 +25,539 @@ COINS = [
     "APTUSDT","FETUSDT","UNIUSDT","AAVEUSDT","TAOUSDT",
 ]
 
-# Signal thresholds (ML will tune these)
-OB_IMBALANCE_MIN  = 3.0    # bid/ask ratio minimum
-LARGE_TRADE_USD   = 50_000 # minimum trade size to count
-LARGE_TRADE_COUNT = 2      # minimum large trades in 5 min
-FUNDING_MAX_LONG  = 0.0003 # max funding for longs (0.03%)
-FUNDING_MIN_SHORT =-0.0001 # min funding for shorts
-OI_CHANGE_LONG    = 0.005  # OI must increase 0.5% for longs (was 1.5%)
-OI_CHANGE_SHORT   =-0.005  # OI must decrease 0.5% for shorts (was 2%)
-VWAP_DISTANCE_MAX = 0.015  # within 1.5% of VWAP (was 0.8%)
+OB_IMBALANCE_MIN  = 3.0
+LARGE_TRADE_USD   = 50_000
+LARGE_TRADE_COUNT = 2
+FUNDING_MAX_LONG  = 0.0003
+FUNDING_MIN_SHORT =-0.0001
+OI_CHANGE_LONG    = 0.005
+OI_CHANGE_SHORT   =-0.005
+VWAP_DISTANCE_MAX = 0.015
 
-# Risk (per trade)
-RISK_PCT   = 0.01
-SL_PCT     = 0.008  # 0.8% — tight, orderflow reversal = wrong fast
-TP_PCT     = 0.016  # 1.6% — 2:1 R/R
-MAX_HOLD_M = 60     # 60 minute max hold
+SL_PCT     = 0.008
+TP_PCT     = 0.016
+MAX_HOLD_M = 60
 MAX_POS    = 5
-COOLDOWN_S = 1800   # 30 min per coin
+RISK_PCT   = 0.01
+COOLDOWN_S = 1800
 
-# ML retraining
-ML_RETRAIN_EVERY = 14400  # 4 hours
-ML_MIN_SAMPLES   = 100    # need 100 trades before ML activates
+ML_RETRAIN_EVERY = 14400
+ML_MIN_SAMPLES   = 100
 
-# Debug — set VERBOSE=1 in Railway Variables to see per-coin rejection reasons
-VERBOSE = os.getenv("VERBOSE", "0") == "1"
-
-# Persistent storage — Railway volume at /app/data/ or fallback to /tmp/
-_DATA_DIR = os.getenv("DATA_DIR", "/app/data" if os.path.isdir("/app/data") else "/tmp")
+_DATA_DIR  = os.getenv("DATA_DIR", "/app/data" if os.path.isdir("/app/data") else "/tmp")
 os.makedirs(_DATA_DIR, exist_ok=True)
 os.makedirs(os.path.join(_DATA_DIR, "models"), exist_ok=True)
 DB_PATH    = os.getenv("DB_PATH", os.path.join(_DATA_DIR, f"orderflow_{MODE.lower()}.db"))
 MODELS_DIR = os.path.join(_DATA_DIR, "models")
 
-# ── BTC Macro Regime Filter ──────────────────────────────────────
+ORDERFLOW_FEATURES = ["ob_ratio","large_trades","funding","oi_change","btc_dom_mom","vwap_dist"]
+OHLCV_FEATURES = [
+    "rsi","rsi_slope","rsi_extreme","atr_ratio","vol_ratio","vol_spike","vol_accel",
+    "dist_ema20","dist_ema200","vwap_dist","body_ratio","lower_wick_ratio",
+    "upper_wick_ratio","is_green","consec_bars","funding_proxy",
+    "hour","is_ny","is_asia","is_london",
+]
+
+# ── ccxt exchange (public, no auth needed for market data) ────────
+_ex = ccxt.bitget({
+    "enableRateLimit": True,
+    "options": {"defaultType": "swap"},
+    "timeout": 8000,
+})
+
+def _sym(symbol):
+    """BTCUSDT -> BTC/USDT:USDT"""
+    return symbol.replace("USDT","") + "/USDT:USDT"
+
+# ── BTC regime cache ───────────────────────────────────────────────
 _btc_regime_cache = {"regime": "BULL", "ts": 0}
 
-def get_btc_regime() -> str:
-    """BULL/BEAR based on BTC vs 200-day MA via ccxt. Cached 4h."""
-    global _btc_regime_cache
-    if time.time() - _btc_regime_cache["ts"] < 14400:
-        return _btc_regime_cache["regime"]
+# ── ML model globals ───────────────────────────────────────────────
+_long_model  = None
+_short_model = None
+_long_meta   = {}
+_short_meta  = {}
+
+# ── Telegram ───────────────────────────────────────────────────────
+def tg(msg: str):
+    token   = os.getenv("TELEGRAM_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        print(f"[TG] {msg[:100]}")
+        return
     try:
-        ohlcv = _exchange.fetch_ohlcv("BTC/USDT:USDT", "1d", limit=201)
-        if len(ohlcv) >= 200:
-            closes = [k[4] for k in ohlcv]
-            ma200  = sum(closes[-200:]) / 200
-            price  = closes[-1]
-            regime = "BULL" if price > ma200 else "BEAR"
-            _btc_regime_cache = {"regime": regime, "ts": time.time()}
-            print(f"  [Regime] BTC ${price:,.0f} vs MA200 ${ma200:,.0f} → {regime}")
-            return regime
+        requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+            timeout=10
+        )
     except Exception as e:
-        print(f"  [Regime error] {e}")
-    return _btc_regime_cache["regime"]
+        print(f"[TG error] {e}")
 
-
-# ── Signal dataclass (fallback if trade_executor import fails) ───
+# ── Signal (fallback if trade_executor import fails) ──────────────
 try:
     from trade_executor import Signal
 except Exception:
-    from dataclasses import dataclass as _dc
+    from dataclasses import dataclass as _dc, field as _field
     @_dc
     class Signal:
         symbol: str; direction: str; entry: float
         sl: float; tp1: float; tp2: float; tp3: float
-        atr: float = 0.0; score: float = 7.0; rr: float = 2.0
-        regime: str = "TRENDING"; reasons: list = None
+        atr: float=0.0; score: float=7.0; rr: float=2.0
+        regime: str="TRENDING"; reasons: list=None
         def __post_init__(self):
-            if self.reasons is None: self.reasons = []
+            if self.reasons is None: self.reasons=[]
 
-# ══════════════════════════════════════════════════════════════════
-#  DATABASE — logs every signal and outcome for ML training
-# ══════════════════════════════════════════════════════════════════
+# ── Database ───────────────────────────────────────────────────────
 def init_db():
     conn = sqlite3.connect(DB_PATH)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS signals (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts          TEXT,
-            symbol      TEXT,
-            direction   TEXT,
-            entry       REAL,
-            sl          REAL,
-            tp          REAL,
-            ob_ratio    REAL,
-            large_trades INTEGER,
-            funding     REAL,
-            oi_change   REAL,
-            btc_dom_mom REAL,
-            vwap_dist   REAL,
-            ml_prob     REAL,
-            outcome     TEXT,
-            pnl_pct     REAL,
-            hold_min    REAL
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS ml_params (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts          TEXT,
-            params      TEXT,
-            sharpe      REAL,
-            win_rate    REAL,
-            n_trades    INTEGER
-        )
-    """)
-    conn.commit()
-    conn.close()
+    conn.execute("""CREATE TABLE IF NOT EXISTS signals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT, symbol TEXT, direction TEXT,
+        entry REAL, sl REAL, tp REAL,
+        ob_ratio REAL, large_trades INTEGER, funding REAL,
+        oi_change REAL, btc_dom_mom REAL, vwap_dist REAL,
+        ml_prob REAL, outcome TEXT, pnl_pct REAL, hold_min REAL
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS ml_params (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT, params TEXT, sharpe REAL, win_rate REAL, n_trades INTEGER
+    )""")
+    conn.commit(); conn.close()
 
-def log_signal(sig_data: dict):
-    conn = sqlite3.connect(DB_PATH)
-    cols = ",".join(sig_data.keys())
-    vals = ",".join(["?" for _ in sig_data])
-    conn.execute(f"INSERT INTO signals ({cols}) VALUES ({vals})",
-                 list(sig_data.values()))
-    conn.commit()
-    conn.close()
-
-def update_outcome(signal_id: int, outcome: str, pnl_pct: float, hold_min: float):
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("UPDATE signals SET outcome=?, pnl_pct=?, hold_min=? WHERE id=?",
-                 (outcome, pnl_pct, hold_min, signal_id))
-    conn.commit()
-    conn.close()
-
-# ══════════════════════════════════════════════════════════════════
-#  DATA SOURCES — real-time, leading indicators
-# ══════════════════════════════════════════════════════════════════
-
-def get_orderbook_imbalance(symbol: str) -> float:
-    """
-    Fetch order book via ccxt Bitget (proven to work on Railway).
-    symbol format: BTCUSDT -> BTC/USDT:USDT
-    Ratio > 3.0 = strong buy pressure, < 0.33 = strong sell pressure
-    """
+def log_signal(data: dict):
     try:
-        # Convert BTCUSDT -> BTC/USDT:USDT for ccxt
-        base = symbol.replace("USDT", "")
-        ccxt_sym = f"{base}/USDT:USDT"
-        ob = _exchange.fetch_order_book(ccxt_sym, limit=20)
-        bids = ob.get("bids", [])
-        asks = ob.get("asks", [])
+        conn = sqlite3.connect(DB_PATH)
+        cols = ",".join(data.keys())
+        vals = ",".join(["?"]*len(data))
+        conn.execute(f"INSERT INTO signals ({cols}) VALUES ({vals})", list(data.values()))
+        conn.commit(); conn.close()
+    except: pass
+
+def update_outcome(sig_id: int, outcome: str, pnl: float, hold: float):
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute("UPDATE signals SET outcome=?,pnl_pct=?,hold_min=? WHERE id=?",
+                     (outcome, pnl, hold, sig_id))
+        conn.commit(); conn.close()
+    except: pass
+
+def count_completed():
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        n = conn.execute("SELECT COUNT(*) FROM signals WHERE outcome IS NOT NULL").fetchone()[0]
+        conn.close(); return n
+    except: return 0
+
+# ── Market data via ccxt ───────────────────────────────────────────
+def get_ob(symbol: str) -> float:
+    try:
+        ob = _ex.fetch_order_book(_sym(symbol), limit=20)
+        bids = ob.get("bids", []); asks = ob.get("asks", [])
         if not bids or not asks: return 1.0
-        bid_vol = sum(float(b[0]) * float(b[1]) for b in bids)
-        ask_vol = sum(float(a[0]) * float(a[1]) for a in asks)
-        if ask_vol <= 0: return 1.0
-        return round(bid_vol / ask_vol, 3)
+        bv = sum(float(b[0])*float(b[1]) for b in bids)
+        av = sum(float(a[0])*float(a[1]) for a in asks)
+        return round(bv/av, 3) if av > 0 else 1.0
     except Exception as e:
-        print(f"  [OB error] {symbol}: {e}")
+        if VERBOSE: print(f"  [OB err] {symbol}: {e}")
         return 1.0
 
-def get_large_trades(symbol: str, min_usd: float = 50_000, minutes: int = 5) -> dict:
-    """Fetch recent trades via ccxt and count large orders."""
+def get_large_trades(symbol: str) -> dict:
     try:
-        base = symbol.replace("USDT", "")
-        ccxt_sym = f"{base}/USDT:USDT"
-        trades = _exchange.fetch_trades(ccxt_sym, limit=200)
-        cutoff = time.time() - minutes * 60
-        buy_c=0; sell_c=0; buy_v=0.0; sell_v=0.0
+        trades = _ex.fetch_trades(_sym(symbol), limit=200)
+        cutoff = time.time() - 300  # 5 min
+        bc=0; sc=0; bv=0.0; sv=0.0
         for t in trades:
             if t["timestamp"] and t["timestamp"]/1000 < cutoff: continue
-            usd_val = float(t["price"]) * float(t["amount"])
-            if usd_val < min_usd: continue
-            if t["side"] == "buy":
-                buy_c += 1; buy_v += usd_val
-            else:
-                sell_c += 1; sell_v += usd_val
-        return {"buy_count":buy_c,"sell_count":sell_c,
-                "buy_vol":buy_v,"sell_vol":sell_v}
-    except Exception as e:
-        print(f"  [trades error] {symbol}: {e}")
-        return {"buy_count":0,"sell_count":0,"buy_vol":0,"sell_vol":0}
+            usd = float(t["price"]) * float(t["amount"])
+            if usd < LARGE_TRADE_USD: continue
+            if t["side"] == "buy": bc+=1; bv+=usd
+            else: sc+=1; sv+=usd
+        return {"buy_count":bc,"sell_count":sc,"buy_vol":bv,"sell_vol":sv}
+    except: return {"buy_count":0,"sell_count":0,"buy_vol":0,"sell_vol":0}
 
-
-def get_funding_rate(symbol: str) -> float:
-    """Fetch funding rate via ccxt."""
+def get_funding(symbol: str) -> float:
     try:
-        base = symbol.replace("USDT", "")
-        ccxt_sym = f"{base}/USDT:USDT"
-        fr = _exchange.fetch_funding_rate(ccxt_sym)
-        return float(fr.get("fundingRate", 0))
-    except:
-        return 0.0
-
+        fr = _ex.fetch_funding_rate(_sym(symbol))
+        return float(fr.get("fundingRate", 0) or 0)
+    except: return 0.0
 
 def get_oi_change(symbol: str) -> float:
-    """Open interest change via ccxt."""
+    """OI change proxy from ticker info — avoids hanging API calls."""
     try:
-        base = symbol.replace("USDT", "")
-        ccxt_sym = f"{base}/USDT:USDT"
-        # fetch OI history - last 2 readings
-        oi_hist = _exchange.fetch_open_interest_history(
-            ccxt_sym, timeframe="1h", limit=2
-        )
-        if len(oi_hist) < 2: return 0.0
-        oi_now  = float(oi_hist[-1]["openInterestValue"])
-        oi_prev = float(oi_hist[-2]["openInterestValue"])
-        if oi_prev <= 0: return 0.0
-        return round((oi_now - oi_prev) / oi_prev, 4)
-    except:
-        return 0.0
+        ticker = _ex.fetch_ticker(_sym(symbol))
+        info = ticker.get("info", {})
+        oi = float(info.get("openInterest", 0) or 0)
+        chg = float(info.get("openInterestChg", 0) or 0)
+        if oi > 0 and chg != 0:
+            return round(chg / oi, 4)
+        return 0.002  # default: don't block on missing OI data
+    except: return 0.002
 
-
-def get_btc_dominance_momentum() -> float:
-    """BTC vs ETH 24h performance delta via ccxt."""
+def get_vwap(symbol: str) -> float:
     try:
-        btc = _exchange.fetch_ticker("BTC/USDT:USDT")
-        eth = _exchange.fetch_ticker("ETH/USDT:USDT")
-        btc_chg = float(btc.get("percentage", 0) or 0)
-        eth_chg = float(eth.get("percentage", 0) or 0)
-        return round(btc_chg - eth_chg, 3)
-    except:
-        return 0.0
+        ohlcv = _ex.fetch_ohlcv(_sym(symbol), "5m", limit=288)
+        if not ohlcv: return 0.0
+        tp_vol = sum(((k[2]+k[3]+k[4])/3)*k[5] for k in ohlcv)
+        vol    = sum(k[5] for k in ohlcv)
+        return tp_vol/vol if vol > 0 else 0.0
+    except: return 0.0
+
+def get_btc_dom() -> float:
+    try:
+        btc = _ex.fetch_ticker("BTC/USDT:USDT")
+        eth = _ex.fetch_ticker("ETH/USDT:USDT")
+        return round(float(btc.get("percentage",0) or 0) - float(eth.get("percentage",0) or 0), 3)
+    except: return 0.0
+
+def get_btc_regime() -> str:
+    global _btc_regime_cache
+    if time.time() - _btc_regime_cache["ts"] < 14400:
+        return _btc_regime_cache["regime"]
+    try:
+        ohlcv = _ex.fetch_ohlcv("BTC/USDT:USDT", "1d", limit=201)
+        if len(ohlcv) >= 200:
+            closes = [k[4] for k in ohlcv]
+            ma200  = sum(closes[-200:]) / 200
+            regime = "BULL" if closes[-1] > ma200 else "BEAR"
+            _btc_regime_cache = {"regime": regime, "ts": time.time()}
+            print(f"  [Regime] BTC ${closes[-1]:,.0f} vs MA200 ${ma200:,.0f} → {regime}")
+            return regime
+    except Exception as e:
+        print(f"  [Regime err] {e}")
+    return _btc_regime_cache["regime"]
+
+# ── ML ─────────────────────────────────────────────────────────────
+def load_ml_models():
+    global _long_model, _short_model, _long_meta, _short_meta
+    try:
+        import pickle, glob
+        base = os.path.dirname(os.path.abspath(__file__))
+        for mode, gvar, mvar in [("long",  "_long_model",  "_long_meta"),
+                                   ("short", "_short_model", "_short_meta")]:
+            paths = [
+                os.path.join(MODELS_DIR, f"{mode}_model.pkl"),
+                os.path.join(base, "models", f"{mode}_model.pkl"),
+                f"/app/models/{mode}_model.pkl",
+            ]
+            for p in paths:
+                if os.path.exists(p):
+                    with open(p, "rb") as f:
+                        data = pickle.load(f)
+                    if mode == "long":
+                        _long_model = data["model"]; _long_meta = data.get("meta", {})
+                    else:
+                        _short_model = data["model"]; _short_meta = data.get("meta", {})
+                    n   = data.get("meta", {}).get("n_samples", "?")
+                    auc = data.get("meta", {}).get("auc", 0)
+                    ft  = "orderflow" if data.get("meta",{}).get("features")==ORDERFLOW_FEATURES else "OHLCV"
+                    print(f"✅ {mode.title()} ML loaded ({n:,} samples, AUC={auc:.3f}, {ft})")
+                    break
+        if not _long_model and not _short_model:
+            print("⚠️  No ML models found — scanning without ML filter")
+    except Exception as e:
+        print(f"⚠️  ML load error: {e}")
+
+def ml_score(direction: str, features: dict) -> float:
+    model = _long_model if direction == "LONG" else _short_model
+    meta  = _long_meta  if direction == "LONG" else _short_meta
+    if model is None: return 0.5
+    try:
+        stored = meta.get("features", OHLCV_FEATURES)
+        feat_order = stored if stored else OHLCV_FEATURES
+        X = np.array([[features.get(f, 0.0) for f in feat_order]], dtype=np.float32)
+        return float(model.predict_proba(X)[0][1])
+    except: return 0.5
+
+def retrain_ml(db_path, models_dir, mode):
+    """Retrain on live orderflow outcomes and save."""
+    try:
+        import pandas as pd
+        from xgboost import XGBClassifier
+        from sklearn.model_selection import cross_val_score
+        from sklearn.calibration import CalibratedClassifierCV
+        import pickle
+
+        conn = sqlite3.connect(db_path)
+        df = pd.read_sql("SELECT * FROM signals WHERE outcome IS NOT NULL", conn)
+        conn.close()
+
+        if len(df) < ML_MIN_SAMPLES:
+            print(f"  [ML] Need {ML_MIN_SAMPLES - len(df)} more trades")
+            return
+
+        X = df[ORDERFLOW_FEATURES].fillna(0).values
+        y = (df["outcome"] == "WIN").astype(int).values
+        pos_w = (y==0).sum() / max((y==1).sum(), 1)
+
+        base_m = XGBClassifier(n_estimators=200, max_depth=4,
+                               scale_pos_weight=pos_w,
+                               use_label_encoder=False,
+                               eval_metric="auc", random_state=42)
+        scores = cross_val_score(base_m, X, y, cv=5, scoring="roc_auc")
+        auc = scores.mean()
+        print(f"  [ML] AUC={auc:.3f} on {len(df)} trades")
+
+        if auc > 0.55:
+            cal = CalibratedClassifierCV(base_m, cv=5, method="isotonic")
+            cal.fit(X, y)
+            path = os.path.join(models_dir, f"live_{mode.lower()}_model.pkl")
+            with open(path, "wb") as f:
+                pickle.dump({"model": cal, "meta": {
+                    "features": ORDERFLOW_FEATURES,
+                    "n_trades": len(df), "auc": auc,
+                    "trained_at": datetime.now(timezone.utc).isoformat(),
+                }}, f)
+            # Update global
+            if mode == "LONG": globals()["_long_model"] = cal; globals()["_long_meta"]["features"] = ORDERFLOW_FEATURES
+            else:              globals()["_short_model"] = cal; globals()["_short_meta"]["features"] = ORDERFLOW_FEATURES
+            tg(f"🧠 <b>ML Updated [{mode}]</b>\nTrades: {len(df)} | AUC: {auc:.3f}")
+    except Exception as e:
+        print(f"  [ML retrain err] {e}")
+
+# ── Main scanner ───────────────────────────────────────────────────
+class Scanner:
+    def __init__(self):
+        init_db()
+        self.cooldowns   = {}
+        self.cycle       = 0
+        self.last_hb     = time.time()
+        self.last_train  = 0
+        self.last_summary= 0
+        self.executor    = None
+        self._init_exec()
+        load_ml_models()
+
+    def _init_exec(self):
+        try:
+            from trade_executor import TradeExecutor
+            self.executor = TradeExecutor()
+            print(f"✅ Executor connected [{MODE} mode]")
+        except Exception as e:
+            print(f"⚠️  Executor: {e}")
+
+    def _cool(self, sym): return time.time() - self.cooldowns.get(sym, 0) < COOLDOWN_S
+
+    def check(self, symbol: str):
+        try:
+            # Gate 1: Order book imbalance
+            ob = get_ob(symbol)
+            is_long  = MODE == "LONG"  and ob >= OB_IMBALANCE_MIN
+            is_short = MODE == "SHORT" and ob <= (1/OB_IMBALANCE_MIN)
+            if not is_long and not is_short:
+                if VERBOSE: print(f"  [{symbol}] ❌ OB {ob:.2f}")
+                return None
+            direction = "LONG" if is_long else "SHORT"
+
+            # BTC regime gate
+            if direction == "LONG" and get_btc_regime() == "BEAR":
+                if VERBOSE: print(f"  [{symbol}] ❌ BEAR regime — paper only")
+                return None
+
+            # Gate 2: Large trades
+            lt = get_large_trades(symbol)
+            lt_n = lt["buy_count"] if direction=="LONG" else lt["sell_count"]
+            if lt_n < LARGE_TRADE_COUNT:
+                if VERBOSE: print(f"  [{symbol}] ❌ Large trades {lt_n}")
+                return None
+
+            # Gate 3: Funding
+            funding = get_funding(symbol)
+            if direction=="LONG"  and funding > FUNDING_MAX_LONG:
+                if VERBOSE: print(f"  [{symbol}] ❌ Funding {funding:.5f} too high")
+                return None
+            if direction=="SHORT" and funding < FUNDING_MIN_SHORT:
+                if VERBOSE: print(f"  [{symbol}] ❌ Funding {funding:.5f} too low")
+                return None
+
+            # Gate 4: OI change
+            oi = get_oi_change(symbol)
+            if direction=="LONG"  and oi < OI_CHANGE_LONG:
+                if VERBOSE: print(f"  [{symbol}] ❌ OI {oi:.4f}")
+                return None
+            if direction=="SHORT" and oi > OI_CHANGE_SHORT:
+                if VERBOSE: print(f"  [{symbol}] ❌ OI {oi:.4f}")
+                return None
+
+            # Gate 5: VWAP proximity
+            vwap  = get_vwap(symbol)
+            price = vwap
+            try:
+                tick  = _ex.fetch_ticker(_sym(symbol))
+                price = float(tick.get("last", vwap) or vwap)
+            except: pass
+            vwap_dist = abs(price - vwap) / vwap if vwap > 0 else 0.0
+            if vwap_dist > VWAP_DISTANCE_MAX:
+                if VERBOSE: print(f"  [{symbol}] ❌ VWAP dist {vwap_dist:.4f}")
+                return None
+
+            # BTC dominance
+            dom = get_btc_dom()
+            if direction=="LONG"  and dom >  0.5: return None
+            if direction=="SHORT" and dom < -0.5: return None
+
+            # ML gate
+            features = {"ob_ratio": ob, "large_trades": lt_n, "funding": funding,
+                        "oi_change": oi, "btc_dom_mom": dom, "vwap_dist": vwap_dist}
+            prob = ml_score(direction, features)
+            if prob < 0.55 and (_long_model or _short_model):
+                if VERBOSE: print(f"  [{symbol}] ❌ ML {prob:.3f}")
+                return None
+
+            # Log signal
+            db_row = {"ts": datetime.now(timezone.utc).isoformat(),
+                      "symbol": symbol, "direction": direction,
+                      "entry": price, "sl": 0, "tp": 0,
+                      **features, "ml_prob": prob,
+                      "outcome": None, "pnl_pct": None, "hold_min": None}
+            log_signal(db_row)
+
+            sl = price*(1-SL_PCT) if direction=="LONG" else price*(1+SL_PCT)
+            tp = price*(1+TP_PCT) if direction=="LONG" else price*(1-TP_PCT)
+            return {"symbol": symbol, "direction": direction,
+                    "entry": price, "sl": sl, "tp": tp,
+                    "ob_ratio": round(ob,2), "large_trades": lt_n,
+                    "funding": round(funding,5), "ml_prob": round(prob,3)}
+        except Exception as e:
+            print(f"  [{symbol}] check error: {e}")
+            return None
+
+    def _fire(self, sig):
+        self.cooldowns[sig["symbol"]] = time.time()
+        e = "📈" if sig["direction"]=="LONG" else "📉"
+        tg(f"{e} <b>ORDERFLOW {sig['direction']} — {sig['symbol']}</b>\n\n"
+           f"Entry  <b>${sig['entry']:.6g}</b>\n"
+           f"🛑 SL   ${sig['sl']:.6g}\n"
+           f"🎯 TP   ${sig['tp']:.6g}\n\n"
+           f"OB: {sig['ob_ratio']}x | LT: {sig['large_trades']} | "
+           f"ML: {sig['ml_prob']*100:.0f}%")
+        print(f"  🔥 {sig['direction']} {sig['symbol']} OB={sig['ob_ratio']} ML={sig['ml_prob']:.2f}")
+        if self.executor:
+            try:
+                self.executor.on_signal(Signal(
+                    symbol=sig["symbol"].replace("USDT","/USDT"),
+                    direction=sig["direction"], entry=sig["entry"],
+                    sl=sig["sl"], tp1=sig["entry"]*(1.008 if sig["direction"]=="LONG" else 0.992),
+                    tp2=sig["tp"], tp3=sig["tp"], atr=sig["entry"]*0.008,
+                    score=8.0+sig["ml_prob"]*2, rr=TP_PCT/SL_PCT,
+                    reasons=[f"OB {sig['ob_ratio']}x", f"ML {sig['ml_prob']:.2f}"],
+                ))
+            except Exception as e:
+                print(f"  Executor err: {e}")
+
+    def _daily_summary(self):
+        try:
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            conn  = sqlite3.connect(DB_PATH)
+            row   = conn.execute(
+                "SELECT COUNT(*), SUM(outcome='WIN'), SUM(outcome='LOSS'), AVG(pnl_pct) "
+                "FROM signals WHERE ts LIKE ? AND outcome IS NOT NULL",
+                (f"{today}%",)).fetchone()
+            all_t = conn.execute(
+                "SELECT COUNT(*), SUM(outcome='WIN'), SUM(pnl_pct) "
+                "FROM signals WHERE outcome IS NOT NULL").fetchone()
+            sigs  = conn.execute("SELECT COUNT(*) FROM signals WHERE ts LIKE ?",
+                                 (f"{today}%",)).fetchone()[0]
+            conn.close()
+            n,w,l,avg = row[0] or 0, row[1] or 0, row[2] or 0, row[3] or 0
+            at,aw,ap  = all_t[0] or 0, all_t[1] or 0, all_t[2] or 0
+            bal = "?"
+            try:
+                if self.executor: bal = f"${self.executor.client.get_balance():.2f}"
+            except: pass
+            e = "📈" if MODE=="LONG" else "📉"
+            tg(f"{e} <b>Daily Summary [{MODE}] — {today}</b>\n\n"
+               f"💰 Wallet: <b>{bal} USDT</b>\n\n"
+               f"Today: {sigs} signals | {n} trades | {w}W/{l}L | "
+               f"avg {avg*100:+.2f}%\n"
+               f"All time: {at} trades | {aw}W | total {ap*100:+.2f}%\n\n"
+               f"ML: {count_completed()}/{ML_MIN_SAMPLES} trades | "
+               f"Regime: {get_btc_regime()}")
+        except Exception as e:
+            print(f"  [Summary err] {e}")
+
+    def run(self):
+        print(f"\n{'='*55}")
+        print(f"  ORDERFLOW SCANNER [{MODE} BOT]")
+        print(f"  Coins: {len(COINS)} | SL: {SL_PCT*100:.1f}% | TP: {TP_PCT*100:.1f}%")
+        print(f"  DB: {DB_PATH}")
+        print(f"{'='*55}\n")
+
+        # Startup connectivity test
+        print("  Testing ccxt connectivity...")
+        try:
+            ob = get_ob("BTCUSDT")
+            print(f"  ✅ OB working: BTC ratio = {ob:.3f}")
+        except Exception as e:
+            print(f"  ⚠️  OB failed: {e}")
+        try:
+            fr = get_funding("BTCUSDT")
+            print(f"  ✅ Funding working: {fr:.6f}")
+        except Exception as e:
+            print(f"  ⚠️  Funding failed: {e}")
+        print("  Connectivity test done\n")
+
+        # Wallet balance
+        bal = "unknown"
+        try:
+            if self.executor:
+                b = self.executor.client.get_balance()
+                if b: bal = f"${b:.2f} USDT"
+        except: pass
+
+        e = "📈" if MODE=="LONG" else "📉"
+        tg(f"{e} <b>OrderFlow {MODE} Bot LIVE</b>\n\n"
+           f"💰 Wallet: <b>{bal}</b>\n"
+           f"Coins: {len(COINS)} | SL: {SL_PCT*100:.1f}% | TP: {TP_PCT*100:.1f}%\n"
+           f"ML: {'Active' if _long_model or _short_model else 'No models'}")
+
+        while True:
+            try:
+                self.cycle += 1
+                now = datetime.now(timezone.utc)
+
+                # Midnight summary
+                if now.hour == 0 and now.minute == 0:
+                    if time.time() - self.last_summary > 3600:
+                        self.last_summary = time.time()
+                        threading.Thread(target=self._daily_summary, daemon=True).start()
+
+                # ML retrain
+                if time.time() - self.last_train > ML_RETRAIN_EVERY:
+                    if count_completed() >= ML_MIN_SAMPLES:
+                        self.last_train = time.time()
+                        threading.Thread(
+                            target=retrain_ml,
+                            args=(DB_PATH, MODELS_DIR, MODE),
+                            daemon=True
+                        ).start()
+
+                # Scan
+                found = 0
+                for sym in COINS:
+                    if self._cool(sym): continue
+                    sig = self.check(sym)
+                    if sig:
+                        self._fire(sig)
+                        found += 1
+                    time.sleep(0.3)
+
+                if self.cycle % 10 == 0:
+                    ml_n = count_completed()
+                    ml_s = f"Active ({ml_n})" if (_long_model and ml_n >= ML_MIN_SAMPLES) else f"Warming ({ml_n}/{ML_MIN_SAMPLES})"
+                    print(f"[Cycle #{self.cycle}] Signals: {found} | ML: {ml_s}")
+
+                time.sleep(10)
+
+            except KeyboardInterrupt:
+                print("\nStopped.")
+                tg("🛑 Scanner stopped.")
+                break
+            except Exception as e:
+                import traceback
+                print(f"[ERROR] {e}")
+                print(traceback.format_exc())
+                time.sleep(15)
+
+if __name__ == "__main__":
+    Scanner().run()
