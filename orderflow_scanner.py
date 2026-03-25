@@ -354,19 +354,46 @@ class Scanner:
     def _cool(self, sym): return time.time() - self.cooldowns.get(sym, 0) < COOLDOWN_S
 
     def _opposite_active(self, sym, direction):
-        """True if the OTHER bot direction has traded this symbol recently.
-        Reads a shared lock file to coordinate between LONG and SHORT bot processes."""
+        """True if the OTHER bot direction has an active position on this symbol.
+
+        Two-layer check:
+        1. Shared lock file written by whichever bot last fired on this symbol
+        2. Direct Bitget position query — the definitive source of truth
+        """
+        # Layer 1: lock file (fast, local)
         try:
             lock_path = os.path.join(_DATA_DIR, f"active_{sym}.json")
-            if not os.path.exists(lock_path): return False
-            with open(lock_path) as f:
-                data = json.load(f)
-            # Block if opposite direction traded within 2x cooldown
-            if data.get("direction") != direction:
-                age = time.time() - data.get("ts", 0)
-                if age < COOLDOWN_S * 2:
-                    return True
+            if os.path.exists(lock_path):
+                with open(lock_path) as f:
+                    data = json.load(f)
+                if data.get("direction") != direction:
+                    age = time.time() - data.get("ts", 0)
+                    if age < COOLDOWN_S * 2:
+                        print(f"  [{sym}] ❌ Correlation block (lock file) — {data.get('direction')} active")
+                        return True
         except: pass
+
+        # Layer 2: live Bitget position check (definitive)
+        # Both bots share one account — if any position is open on this symbol
+        # in the opposite direction, block regardless of lock file state
+        try:
+            import ccxt as _ccxt
+            _chk_ex = _ccxt.bitget({
+                "apiKey":     os.getenv("BITGET_API_KEY", ""),
+                "secret":     os.getenv("BITGET_SECRET_KEY", ""),
+                "password":   os.getenv("BITGET_PASSPHRASE", ""),
+                "enableRateLimit": True,
+                "options": {"defaultType": "swap"},
+            })
+            positions = _chk_ex.fetch_positions([_sym(sym)])
+            for p in positions:
+                if float(p.get("contracts", 0) or 0) > 0:
+                    pos_side = p.get("side", "").upper()  # "long" or "short"
+                    if pos_side and pos_side != direction:
+                        print(f"  [{sym}] ❌ Correlation block (Bitget) — {pos_side} position open")
+                        return True
+        except Exception as e:
+            if VERBOSE: print(f"  [CorrelCheck] {sym}: {e}")
         return False
 
     def _write_active(self, sym, direction):
