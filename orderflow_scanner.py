@@ -81,29 +81,30 @@ _btc_regime_cache = {"regime": "BULL", "ts": 0}
 def get_btc_regime() -> str:
     """
     Returns 'BULL' or 'BEAR' based on BTC vs 200-day MA.
-    BEAR = BTC below 200d MA = long bot paper trades only.
-    Cached for 1 hour to avoid hammering the API.
+    Uses Binance daily klines (reliable, fast).
+    Cached for 4 hours.
     """
     global _btc_regime_cache
-    if time.time() - _btc_regime_cache["ts"] < 3600:
+    if time.time() - _btc_regime_cache["ts"] < 14400:  # 4h cache
         return _btc_regime_cache["regime"]
     try:
-        # Fetch 200 daily candles
         url = "https://api.binance.com/api/v3/klines"
         r = requests.get(url, params={
-            "symbol": "BTCUSDT", "interval": "1d", "limit": 210
-        }, timeout=5)
+            "symbol": "BTCUSDT", "interval": "1d", "limit": 201
+        }, timeout=8)
+        r.raise_for_status()
         klines = r.json()
-        if len(klines) >= 200:
+        if isinstance(klines, list) and len(klines) >= 200:
             closes = [float(k[4]) for k in klines]
             ma200  = sum(closes[-200:]) / 200
             price  = closes[-1]
             regime = "BULL" if price > ma200 else "BEAR"
             _btc_regime_cache = {"regime": regime, "ts": time.time()}
+            print(f"  [Regime] BTC ${price:,.0f} vs MA200 ${ma200:,.0f} → {regime}")
             return regime
-    except:
-        pass
-    return _btc_regime_cache["regime"]  # return cached on error
+    except Exception as e:
+        print(f"  [Regime] Error: {e} — using cached: {_btc_regime_cache['regime']}")
+    return _btc_regime_cache["regime"]
 
 # ── Standalone Telegram ──────────────────────────────────────────
 def tg(msg: str) -> None:
@@ -411,17 +412,22 @@ def get_oi_change(symbol: str) -> float:
 
 def get_btc_dominance_momentum() -> float:
     """
-    BTC dominance change over last hour.
-    Rising dominance = altcoins weakening (short altcoins)
-    Falling dominance = altcoins strengthening (long altcoins)
+    BTC dominance proxy using BTC vs total crypto market cap ratio.
+    Uses BTC/USDT price momentum vs ETH/USDT as a fast proxy.
+    CoinGecko removed as it's slow and rate-limited.
     """
     try:
-        url = "https://api.coingecko.com/api/v3/global"
-        r = requests.get(url, timeout=5)
-        dom = r.json()["data"]["market_cap_percentage"]["btc"]
-        return round(dom, 2)  # just return current; momentum tracked in memory
+        # Fast proxy: BTC 1h return vs ETH 1h return
+        # If BTC outperforms ETH → dominance rising → bearish for alts
+        url = "https://api.binance.com/api/v3/ticker/24hr"
+        btc = requests.get(url, params={"symbol":"BTCUSDT"}, timeout=3).json()
+        eth = requests.get(url, params={"symbol":"ETHUSDT"}, timeout=3).json()
+        btc_chg = float(btc.get("priceChangePercent", 0))
+        eth_chg = float(eth.get("priceChangePercent", 0))
+        # Positive = BTC outperforming = dominance rising
+        return round(btc_chg - eth_chg, 3)
     except:
-        return 50.0
+        return 0.0
 
 def get_vwap(symbol: str) -> float:
     """VWAP from last 24h of 5m candles."""
@@ -1057,13 +1063,19 @@ class OrderFlowScanner:
                     print(f"[Cycle #{self.cycle}] Signals: {signals_this_cycle} | "
                           f"ML: {ml_status}")
 
+                # Print alive message every 10 cycles (~100s)
+                if self.cycle % 10 == 0:
+                    print(f"[Cycle #{self.cycle}] Alive — {signals_this_cycle} signals this cycle")
+
                 time.sleep(10)  # scan every 10 seconds
 
             except KeyboardInterrupt:
                 print("\nStopped.")
                 break
             except Exception as e:
+                import traceback
                 print(f"[ERROR] {e}")
+                print(traceback.format_exc())
                 time.sleep(15)
 
 if __name__ == "__main__":
