@@ -140,7 +140,7 @@ def _load_ml_models():
             _os.path.join(base, "models"),         # /app/models (repo)
             "/app/models",                        # Railway absolute path
             "/app/data/models",                   # Volume absolute path
-            _os.path.join(os.getcwd(), "models"),  # Working directory
+            _os.path.join(_os.getcwd(), "models"),  # Working directory
         ]
 
         def find_model(filename):
@@ -188,7 +188,7 @@ def _load_ml_models():
                 if _os.path.exists(trainer):
                     print("   Starting ml_trainer.py in background (takes ~25min)...")
                     subprocess.Popen([sys.executable, trainer],
-                                     env={**os.environ, "MODELS_DIR": MODELS_DIR})
+                                     env={**_os.environ, "MODELS_DIR": MODELS_DIR})
                     print("   Training started — bot runs without ML filter until complete")
                     tg("🧠 <b>ML Training Started</b>\n"
                        "No pre-trained models found.\n"
