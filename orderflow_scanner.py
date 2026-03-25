@@ -45,8 +45,8 @@ LARGE_TRADE_COUNT = 1         # was 2
 
 FUNDING_MAX_LONG  = 0.0003
 FUNDING_MIN_SHORT =-0.0001
-OI_CHANGE_LONG    = 0.005
-OI_CHANGE_SHORT   =-0.005
+OI_CHANGE_LONG    = 0.001   # was 0.005 — OI rising 0.1% for LONG
+OI_CHANGE_SHORT   =-0.001   # was -0.005 — OI falling 0.1% for SHORT
 VWAP_DISTANCE_MAX = 0.015
 
 SL_PCT     = 0.008
@@ -206,8 +206,8 @@ def get_oi_change(symbol: str) -> float:
         chg = float(info.get("openInterestChg", 0) or 0)
         if oi > 0 and chg != 0:
             return round(chg / oi, 4)
-        return 0.002  # default: don't block on missing OI data
-    except: return 0.002
+        return 0.0  # neutral: missing data should not block signals
+    except: return 0.0
 
 def get_vwap(symbol: str) -> float:
     try:
