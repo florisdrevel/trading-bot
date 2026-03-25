@@ -38,8 +38,9 @@ COINS = [
 # For SHORT: ob <= 0.667 (asks dominate by 50%)
 OB_IMBALANCE_MIN  = 1.5
 
-# Large trades: lowered USD threshold and count to get data flowing
-LARGE_TRADE_USD   = 20_000    # was 50_000
+# Large trades: lowered to get data flowing for ML warmup
+# $5k catches real institutional flow on most alts in a 5-min window
+LARGE_TRADE_USD   = 5_000     # was 50_000 → 20_000 → 5_000
 LARGE_TRADE_COUNT = 1         # was 2
 
 FUNDING_MAX_LONG  = 0.0003
@@ -422,39 +423,45 @@ class Scanner:
             is_long  = MODE == "LONG"  and ob >= OB_IMBALANCE_MIN
             is_short = MODE == "SHORT" and ob <= (1/OB_IMBALANCE_MIN)
             if not is_long and not is_short:
-                if VERBOSE: print(f"  [{symbol}] ❌ OB {ob:.2f}")
+                if VERBOSE: print(f"  [{symbol}] ❌ G1:OB {ob:.2f} (need {'≥' if MODE=='LONG' else '≤'}{OB_IMBALANCE_MIN if MODE=='LONG' else 1/OB_IMBALANCE_MIN:.3f})")
                 return None
             direction = "LONG" if is_long else "SHORT"
+            print(f"  [{symbol}] ✅ G1:OB {ob:.2f} → {direction}")
 
             # BTC regime gate
-            if direction == "LONG" and get_btc_regime() == "BEAR":
-                if VERBOSE: print(f"  [{symbol}] ❌ BEAR regime — paper only")
+            regime = get_btc_regime()
+            if direction == "LONG" and regime == "BEAR":
+                print(f"  [{symbol}] ❌ BEAR regime — skipping LONG")
                 return None
 
-            # Gate 2: Large trades (count ≥ 1 trade of ≥ $20k in last 5 min)
+            # Gate 2: Large trades (count ≥ 1 trade of ≥ $5k in last 5 min)
             lt   = get_large_trades(symbol)
             lt_n = lt["buy_count"] if direction=="LONG" else lt["sell_count"]
+            lt_v = lt["buy_vol"]   if direction=="LONG" else lt["sell_vol"]
             if lt_n < LARGE_TRADE_COUNT:
-                if VERBOSE: print(f"  [{symbol}] ❌ Large trades {lt_n}")
+                print(f"  [{symbol}] ❌ G2:LT {lt_n} trades (buy={lt['buy_count']} sell={lt['sell_count']}, need {LARGE_TRADE_COUNT})")
                 return None
+            print(f"  [{symbol}] ✅ G2:LT {lt_n} trades ${lt_v:,.0f}")
 
             # Gate 3: Funding
             funding = get_funding(symbol)
             if direction=="LONG"  and funding > FUNDING_MAX_LONG:
-                if VERBOSE: print(f"  [{symbol}] ❌ Funding {funding:.5f} too high")
+                print(f"  [{symbol}] ❌ G3:Funding {funding:.5f} > {FUNDING_MAX_LONG}")
                 return None
             if direction=="SHORT" and funding < FUNDING_MIN_SHORT:
-                if VERBOSE: print(f"  [{symbol}] ❌ Funding {funding:.5f} too low")
+                print(f"  [{symbol}] ❌ G3:Funding {funding:.5f} < {FUNDING_MIN_SHORT}")
                 return None
+            print(f"  [{symbol}] ✅ G3:Funding {funding:.5f}")
 
             # Gate 4: OI change
             oi = get_oi_change(symbol)
             if direction=="LONG"  and oi < OI_CHANGE_LONG:
-                if VERBOSE: print(f"  [{symbol}] ❌ OI {oi:.4f}")
+                print(f"  [{symbol}] ❌ G4:OI {oi:.4f} < {OI_CHANGE_LONG}")
                 return None
             if direction=="SHORT" and oi > OI_CHANGE_SHORT:
-                if VERBOSE: print(f"  [{symbol}] ❌ OI {oi:.4f}")
+                print(f"  [{symbol}] ❌ G4:OI {oi:.4f} > {OI_CHANGE_SHORT}")
                 return None
+            print(f"  [{symbol}] ✅ G4:OI {oi:.4f}")
 
             # Gate 5: VWAP proximity
             vwap  = get_vwap(symbol)
@@ -465,21 +472,27 @@ class Scanner:
             except: pass
             vwap_dist = abs(price - vwap) / vwap if vwap > 0 else 0.0
             if vwap_dist > VWAP_DISTANCE_MAX:
-                if VERBOSE: print(f"  [{symbol}] ❌ VWAP dist {vwap_dist:.4f}")
+                print(f"  [{symbol}] ❌ G5:VWAP dist {vwap_dist:.4f} > {VWAP_DISTANCE_MAX}")
                 return None
+            print(f"  [{symbol}] ✅ G5:VWAP dist {vwap_dist:.4f}")
 
             # BTC dominance
             dom = get_btc_dom()
-            if direction=="LONG"  and dom >  0.5: return None
-            if direction=="SHORT" and dom < -0.5: return None
+            if direction=="LONG"  and dom >  0.5:
+                print(f"  [{symbol}] ❌ BTC dom {dom:.3f} too high for LONG")
+                return None
+            if direction=="SHORT" and dom < -0.5:
+                print(f"  [{symbol}] ❌ BTC dom {dom:.3f} too low for SHORT")
+                return None
 
             # ML gate
             features = {"ob_ratio": ob, "large_trades": lt_n, "funding": funding,
                         "oi_change": oi, "btc_dom_mom": dom, "vwap_dist": vwap_dist}
             prob = ml_score(direction, features)
             if prob < 0.55 and (_long_model or _short_model):
-                if VERBOSE: print(f"  [{symbol}] ❌ ML {prob:.3f}")
+                print(f"  [{symbol}] ❌ G6:ML prob {prob:.3f} < 0.55")
                 return None
+            print(f"  [{symbol}] ✅ G6:ML {prob:.3f} — ALL GATES PASSED 🔥")
 
             # Log signal
             db_row = {"ts": datetime.now(timezone.utc).isoformat(),
