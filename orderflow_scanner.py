@@ -91,12 +91,14 @@ def get_btc_regime() -> str:
     if time.time() - _btc_regime_cache["ts"] < 14400:  # 4h cache
         return _btc_regime_cache["regime"]
     try:
-        url = "https://api.binance.com/api/v3/klines"
+        url = "https://api.bitget.com/api/v2/mix/market/candles"
         r = requests.get(url, params={
-            "symbol": "BTCUSDT", "interval": "1d", "limit": 201
+            "symbol": "BTCUSDT", "productType": "USDT-FUTURES",
+            "granularity": "1D", "limit": "201"
         }, timeout=8)
         r.raise_for_status()
-        klines = r.json()
+        resp = r.json()
+        klines = resp.get("data", resp) if isinstance(resp, dict) else resp
         if isinstance(klines, list) and len(klines) >= 200:
             closes = [float(k[4]) for k in klines]
             ma200  = sum(closes[-200:]) / 200
@@ -345,46 +347,66 @@ def update_outcome(signal_id: int, outcome: str, pnl_pct: float, hold_min: float
 
 def get_orderbook_imbalance(symbol: str) -> float:
     """
-    Fetch Binance FUTURES order book and compute bid/ask pressure ratio.
-    Uses fapi.binance.com (perpetual futures) not spot API.
+    Fetch order book from Bitget futures API (same exchange we trade on).
     Ratio > 3.0 = strong buy pressure
     Ratio < 0.33 = strong sell pressure
     """
     try:
-        url = "https://fapi.binance.com/fapi/v1/depth"
-        r = requests.get(url, params={"symbol": symbol, "limit": 20}, timeout=3)
+        # Use Bitget futures API - same exchange as our execution
+        # This ensures OB data matches actual trading conditions
+        url = "https://api.bitget.com/api/v2/mix/market/books"
+        r = requests.get(url, params={
+            "symbol": symbol,
+            "productType": "USDT-FUTURES",
+            "limit": "20"
+        }, timeout=5)
         data = r.json()
-        if "bids" not in data or "asks" not in data:
+        book = data.get("data", {})
+        bids = book.get("bids", [])
+        asks = book.get("asks", [])
+        if not bids or not asks:
+            print(f"  [OB] {symbol} empty book — raw: {str(data)[:100]}")
             return 1.0
-        bid_vol = sum(float(b[1]) * float(b[0]) for b in data["bids"])
-        ask_vol = sum(float(a[1]) * float(a[0]) for a in data["asks"])
+        bid_vol = sum(float(b[0]) * float(b[1]) for b in bids)
+        ask_vol = sum(float(a[0]) * float(a[1]) for a in asks)
         if ask_vol <= 0: return 1.0
         return round(bid_vol / ask_vol, 3)
     except Exception as e:
+        print(f"  [OB error] {symbol}: {e}")
         return 1.0
 
 def get_large_trades(symbol: str, min_usd: float = 50_000, minutes: int = 5) -> dict:
     """
-    Fetch recent trades and count large orders.
+    Fetch recent fills from Bitget futures and count large orders.
     Returns: {buy_count, sell_count, buy_vol, sell_vol}
     """
     try:
-        url = "https://fapi.binance.com/fapi/v1/trades"
-        r = requests.get(url, params={"symbol": symbol, "limit": 500}, timeout=3)
-        trades = r.json()
+        url = "https://api.bitget.com/api/v2/mix/market/fills"
+        r = requests.get(url, params={
+            "symbol": symbol,
+            "productType": "USDT-FUTURES",
+            "limit": "500"
+        }, timeout=5)
+        data = r.json()
+        trades = data.get("data", [])
         cutoff = time.time() * 1000 - minutes * 60 * 1000
         buy_c=0; sell_c=0; buy_v=0.0; sell_v=0.0
         for t in trades:
-            if t["time"] < cutoff: continue
-            usd_val = float(t["price"]) * float(t["qty"])
+            ts = float(t.get("ts", 0))
+            if ts < cutoff: continue
+            price = float(t.get("price", 0))
+            size  = float(t.get("size", 0))
+            usd_val = price * size
             if usd_val < min_usd: continue
-            if t["isBuyerMaker"]:  # seller is taker = aggressive sell
-                sell_c += 1; sell_v += usd_val
-            else:                  # buyer is taker = aggressive buy
+            side = t.get("side", "").upper()
+            if side == "BUY":
                 buy_c += 1; buy_v += usd_val
+            elif side == "SELL":
+                sell_c += 1; sell_v += usd_val
         return {"buy_count":buy_c,"sell_count":sell_c,
                 "buy_vol":buy_v,"sell_vol":sell_v}
-    except:
+    except Exception as e:
+        print(f"  [trades error] {symbol}: {e}")
         return {"buy_count":0,"sell_count":0,"buy_vol":0,"sell_vol":0}
 
 def get_funding_rate(symbol: str) -> float:
@@ -417,39 +439,38 @@ def get_oi_change(symbol: str) -> float:
         return 0.0
 
 def get_btc_dominance_momentum() -> float:
-    """
-    BTC dominance proxy using BTC vs total crypto market cap ratio.
-    Uses BTC/USDT price momentum vs ETH/USDT as a fast proxy.
-    CoinGecko removed as it's slow and rate-limited.
-    """
+    """BTC vs ETH 24h performance delta — proxy for dominance momentum."""
     try:
-        # Fast proxy: BTC 1h return vs ETH 1h return
-        # If BTC outperforms ETH → dominance rising → bearish for alts
-        url = "https://fapi.binance.com/fapi/v1/ticker/24hr"
-        btc = requests.get(url, params={"symbol":"BTCUSDT"}, timeout=3).json()
-        eth = requests.get(url, params={"symbol":"ETHUSDT"}, timeout=3).json()
-        btc_chg = float(btc.get("priceChangePercent", 0))
-        eth_chg = float(eth.get("priceChangePercent", 0))
-        # Positive = BTC outperforming = dominance rising
+        url = "https://api.bitget.com/api/v2/mix/market/ticker"
+        btc = requests.get(url, params={"symbol":"BTCUSDT","productType":"USDT-FUTURES"}, timeout=3).json()
+        eth = requests.get(url, params={"symbol":"ETHUSDT","productType":"USDT-FUTURES"}, timeout=3).json()
+        btc_chg = float(btc["data"][0].get("change24h", 0))
+        eth_chg = float(eth["data"][0].get("change24h", 0))
         return round(btc_chg - eth_chg, 3)
     except:
         return 0.0
 
 def get_vwap(symbol: str) -> float:
-    """VWAP from last 24h of 5m candles."""
+    """VWAP from last 24h using Bitget futures candles."""
     try:
-        url = "https://fapi.binance.com/fapi/v1/klines"
+        url = "https://api.bitget.com/api/v2/mix/market/candles"
         r = requests.get(url, params={
-            "symbol": symbol, "interval": "5m", "limit": 288
-        }, timeout=3)
-        klines = r.json()
+            "symbol": symbol,
+            "productType": "USDT-FUTURES",
+            "granularity": "5m",
+            "limit": "288"
+        }, timeout=5)
+        data = r.json()
+        klines = data.get("data", [])
+        if not klines: return 0.0
         tp_vol = sum(
             ((float(k[2])+float(k[3])+float(k[4]))/3) * float(k[5])
             for k in klines
         )
         vol = sum(float(k[5]) for k in klines)
         return tp_vol / vol if vol > 0 else 0.0
-    except:
+    except Exception as e:
+        print(f"  [VWAP error] {symbol}: {e}")
         return 0.0
 
 # ══════════════════════════════════════════════════════════════════
@@ -740,11 +761,14 @@ class OrderFlowScanner:
             vwap = get_vwap(symbol)
             price = vwap  # approximate — refine with ticker
             try:
-                ticker = requests.get(
-                    "https://fapi.binance.com/fapi/v1/ticker/price",
-                    params={"symbol": symbol}, timeout=2
+                r_tick = requests.get(
+                    "https://api.bitget.com/api/v2/mix/market/ticker",
+                    params={"symbol": symbol, "productType": "USDT-FUTURES"},
+                    timeout=3
                 ).json()
-                price = float(ticker["price"])
+                tick_data = r_tick.get("data", [{}])
+                if tick_data:
+                    price = float(tick_data[0].get("lastPr", price))
             except: pass
 
             if vwap > 0:
@@ -781,11 +805,13 @@ class OrderFlowScanner:
             ml_features["is_london"]= 1 if 7 <= ml_features["hour"] < 12 else 0
             # Fetch quick 1h OHLCV features
             try:
-                r1h = requests.get(
-                    "https://fapi.binance.com/fapi/v1/klines",
-                    params={"symbol": symbol, "interval": "1h", "limit": 30},
-                    timeout=3
+                r1h_resp = requests.get(
+                    "https://api.bitget.com/api/v2/mix/market/candles",
+                    params={"symbol": symbol, "productType": "USDT-FUTURES",
+                            "granularity": "1H", "limit": "30"},
+                    timeout=4
                 ).json()
+                r1h = r1h_resp.get("data", [])
                 if r1h and len(r1h) >= 20:
                     closes = [float(k[4]) for k in r1h]
                     highs  = [float(k[2]) for k in r1h]
