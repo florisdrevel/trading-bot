@@ -68,6 +68,9 @@ COOLDOWN_S = 1800   # 30 min per coin
 ML_RETRAIN_EVERY = 14400  # 4 hours
 ML_MIN_SAMPLES   = 100    # need 100 trades before ML activates
 
+# Debug — set VERBOSE=1 in Railway Variables to see per-coin rejection reasons
+VERBOSE = os.getenv("VERBOSE", "0") == "1"
+
 # Persistent storage — Railway volume at /app/data/ or fallback to /tmp/
 _DATA_DIR = os.getenv("DATA_DIR", "/app/data" if os.path.isdir("/app/data") else "/tmp")
 os.makedirs(_DATA_DIR, exist_ok=True)
@@ -677,6 +680,7 @@ class OrderFlowScanner:
             is_long  = (MODE == "LONG"  and ob >= OB_IMBALANCE_MIN)
             is_short = (MODE == "SHORT" and ob <= (1/OB_IMBALANCE_MIN))
             if not is_long and not is_short:
+                if VERBOSE: print(f"  [{symbol}] ❌ OB ratio {ob:.2f} (need {OB_IMBALANCE_MIN}x for LONG / {1/OB_IMBALANCE_MIN:.2f}x for SHORT)")
                 return None
 
             direction = "LONG" if is_long else "SHORT"
@@ -706,17 +710,26 @@ class OrderFlowScanner:
             lt = get_large_trades(symbol, LARGE_TRADE_USD, 5)
             lt_count = lt["buy_count"] if direction=="LONG" else lt["sell_count"]
             if lt_count < LARGE_TRADE_COUNT:
+                if VERBOSE: print(f"  [{symbol}] ❌ Large trades {lt_count} (need {LARGE_TRADE_COUNT})")
                 return None
 
             # 3. Funding rate not working against us
             funding = get_funding_rate(symbol)
-            if direction=="LONG"  and funding > FUNDING_MAX_LONG:  return None
-            if direction=="SHORT" and funding < FUNDING_MIN_SHORT:  return None
+            if direction=="LONG"  and funding > FUNDING_MAX_LONG:
+                if VERBOSE: print(f"  [{symbol}] ❌ Funding {funding:.5f} too high for LONG (max {FUNDING_MAX_LONG})")
+                return None
+            if direction=="SHORT" and funding < FUNDING_MIN_SHORT:
+                if VERBOSE: print(f"  [{symbol}] ❌ Funding {funding:.5f} too low for SHORT (min {FUNDING_MIN_SHORT})")
+                return None
 
             # 4. OI change confirms
             oi_chg = get_oi_change(symbol)
-            if direction=="LONG"  and oi_chg < OI_CHANGE_LONG:   return None
-            if direction=="SHORT" and oi_chg > OI_CHANGE_SHORT:   return None
+            if direction=="LONG"  and oi_chg < OI_CHANGE_LONG:
+                if VERBOSE: print(f"  [{symbol}] ❌ OI change {oi_chg:.4f} too low for LONG (need {OI_CHANGE_LONG})")
+                return None
+            if direction=="SHORT" and oi_chg > OI_CHANGE_SHORT:
+                if VERBOSE: print(f"  [{symbol}] ❌ OI change {oi_chg:.4f} too high for SHORT (need {OI_CHANGE_SHORT})")
+                return None
 
             # Gate 6 (CoinGlass) removed — ML model handles this filtering
 
@@ -733,7 +746,9 @@ class OrderFlowScanner:
 
             if vwap > 0:
                 vwap_dist = abs(price - vwap) / vwap
-                if vwap_dist > VWAP_DISTANCE_MAX: return None
+                if vwap_dist > VWAP_DISTANCE_MAX:
+                    if VERBOSE: print(f"  [{symbol}] ❌ VWAP dist {vwap_dist:.4f} too far (max {VWAP_DISTANCE_MAX})")
+                    return None
             else:
                 vwap_dist = 0.0
 
@@ -811,6 +826,7 @@ class OrderFlowScanner:
             # ML gate: skip if below 55% (with model loaded)
             # Without model: ml_prob = 0.5, gate passes
             if ml_prob < 0.55 and (_long_model is not None or _short_model is not None):
+                if VERBOSE: print(f"  [{symbol}] ❌ ML prob {ml_prob:.3f} below 0.55")
                 return None
 
             # Legacy ML engine score (SQLite-based, trains on live outcomes)
@@ -1065,7 +1081,11 @@ class OrderFlowScanner:
 
                 # Print alive message every 10 cycles (~100s)
                 if self.cycle % 10 == 0:
-                    print(f"[Cycle #{self.cycle}] Alive — {signals_this_cycle} signals this cycle")
+                    ml_trades = self.ml._count_completed()
+                    ml_str = (f"Active ({ml_trades} trades)"
+                              if self.ml.model else
+                              f"Warming up ({ml_trades}/{ML_MIN_SAMPLES} trades)")
+                    print(f"[Cycle #{self.cycle}] Signals: {signals_this_cycle} | ML: {ml_str}")
 
                 time.sleep(10)  # scan every 10 seconds
 
