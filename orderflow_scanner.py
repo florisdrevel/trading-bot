@@ -589,15 +589,11 @@ class OrderFlowScanner:
         balance_str = "unknown"
         try:
             if self.executor and hasattr(self.executor, 'client'):
-                acc = self.executor.client.get_account()
-                if acc:
-                    for asset in (acc if isinstance(acc, list) else []):
-                        if isinstance(asset, dict) and asset.get("marginCoin") == "USDT":
-                            bal = float(asset.get("available", 0))
-                            balance_str = f"${bal:.2f} USDT"
-                            break
-        except:
-            pass
+                bal = self.executor.client.get_balance()
+                if bal and bal > 0:
+                    balance_str = f"${bal:.2f} USDT"
+        except Exception as e:
+            print(f"  [balance] {e}")
 
         emoji = "📈" if MODE == "LONG" else "📉"
         tg(
