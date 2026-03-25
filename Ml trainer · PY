@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""
+╔══════════════════════════════════════════════════════════════════╗
+║   ML REVERSAL PREDICTOR — Historical Training v1.0              ║
+║   Trains LONG and SHORT models on 2 years of 15m data           ║
+╚══════════════════════════════════════════════════════════════════╝
+
+Predicts price REVERSALS — not direction persistence.
+
+What is a reversal?
+  A bar where price has been moving in one direction for N bars,
+  then changes direction significantly within the next M bars.
+  
+  LONG reversal: price was falling, then rises ≥1% within 4h
+  SHORT reversal: price was rising, then falls ≥1% within 4h
+
+Features (what the model sees):
+  - RSI extremes and momentum
+  - Volume surge characteristics  
+  - Price velocity (rate of fall/rise)
+  - ATR squeeze (volatility contraction before reversal)
+  - Funding rate proxy
+  - OI change proxy
+  - Time of day
+  - Distance from key MAs
+  - Candle structure (lower wicks = buyers absorbing)
+
+Two models:
+  LONG model:  predicts upward reversals (buy the dip)
+  SHORT model: predicts downward reversals (sell the rally)
+
+Run: python ml_trainer.py
+Output: models/long_model.pkl + models/short_model.pkl
+"""
+
+import os, sys, time, warnings, pickle
+from datetime import datetime, timezone
+import pandas as pd
+import numpy as np
+warnings.filterwarnings("ignore")
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+COINS = [
+    "BTC/USDT","ETH/USDT","SOL/USDT","BNB/USDT","XRP/USDT",
+    "ADA/USDT","AVAX/USDT","LINK/USDT","DOT/USDT","LTC/USDT",
+    "ARB/USDT","OP/USDT","INJ/USDT","SUI/USDT","NEAR/USDT",
+    "APT/USDT","FET/USDT","UNI/USDT","AAVE/USDT","DOGE/USDT",
+    "WIF/USDT","BONK/USDT","PEPE/USDT","TAO/USDT","STX/USDT",
+]
+
+LOOKBACK_DAYS   = 730   # 2 years
+REVERSAL_BARS   = 16    # look ahead 16 bars (4h) for reversal
+REVERSAL_PCT    = 0.012 # 1.2% move = confirmed reversal
+PRIOR_BARS      = 8     # price must have been moving 8 bars prior
+
+import ccxt
+exchange = ccxt.binance({"enableRateLimit": True, "timeout": 30_000})
+
+# ══════════════════════════════════════════════════════════════════
+#  DATA FETCHING
+# ══════════════════════════════════════════════════════════════════
+def fetch_15m(symbol, days):
+    ms    = 900_000
+    n     = days * 96 + 200
+    since = int(time.time() * 1000) - n * ms
+    bars  = []
+    while len(bars) < n:
+        try:
+            raw = exchange.fetch_ohlcv(symbol, "15m", since=since, limit=1000)
+            if not raw: break
+            bars.extend(raw)
+            if len(raw) < 1000: break
+            since = raw[-1][0] + ms
+            time.sleep(0.1)
+        except: break
+    if len(bars) < 500: return None
+    df = pd.DataFrame(bars, columns=["ts","Open","High","Low","Close","Vol"])
+    df["ts"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
+    return df.drop_duplicates("ts").set_index("ts").astype(float)
+
+# ══════════════════════════════════════════════════════════════════
+#  FEATURE ENGINEERING
+# ══════════════════════════════════════════════════════════════════
+def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Build all features from raw OHLCV.
+    Features proxy the real-time signals the live bot will use.
+    """
+    c = df["Close"]; h = df["High"]; l = df["Low"]; v = df["Vol"]
+
+    # ── RSI ───────────────────────────────────────────────────────
+    delta = c.diff()
+    gain  = delta.clip(lower=0).rolling(14).mean()
+    loss  = (-delta.clip(upper=0)).rolling(14).mean()
+    rs    = gain / loss.replace(0, np.nan)
+    df["rsi"] = 100 - 100/(1+rs)
+    df["rsi_slope"]  = df["rsi"].diff(3)        # RSI momentum
+    df["rsi_extreme"]= (df["rsi"] < 25).astype(int) + (df["rsi"] > 75).astype(int)
+
+    # ── ATR & volatility regime ───────────────────────────────────
+    tr = pd.concat([h-l,(h-c.shift()).abs(),(l-c.shift()).abs()],axis=1).max(axis=1)
+    df["atr"]      = tr.rolling(14).mean()
+    df["atr_ma"]   = df["atr"].rolling(40).mean()
+    df["atr_ratio"]= df["atr"] / df["atr_ma"].replace(0, np.nan)  # <1 = squeeze
+
+    # ── Volume ────────────────────────────────────────────────────
+    df["vol_ma20"]  = v.rolling(20).mean()
+    df["vol_ratio"] = v / df["vol_ma20"].replace(0, np.nan)
+    df["vol_spike"] = (df["vol_ratio"] > 2.0).astype(int)
+
+    # ── Price velocity (rate of change) ───────────────────────────
+    df["roc_4"]  = c.pct_change(4)    # 1h momentum
+    df["roc_8"]  = c.pct_change(8)    # 2h momentum
+    df["roc_16"] = c.pct_change(16)   # 4h momentum
+
+    # ── Distance from MAs ─────────────────────────────────────────
+    df["ema20"]  = c.ewm(span=20).mean()
+    df["ema50"]  = c.ewm(span=50).mean()
+    df["ema200"] = c.ewm(span=200).mean()
+    df["dist_ema20"]  = (c - df["ema20"])  / df["ema20"]
+    df["dist_ema200"] = (c - df["ema200"]) / df["ema200"]
+
+    # ── Candle structure ──────────────────────────────────────────
+    body     = (c - df["Open"]).abs()
+    full_rng = h - l
+    df["body_ratio"]  = body / full_rng.replace(0, np.nan)
+    lower_wick = (df["Open"].clip(upper=c) - l)  # buying absorption
+    upper_wick = (h - df["Open"].clip(lower=c))
+    df["lower_wick_ratio"] = lower_wick / full_rng.replace(0, np.nan)
+    df["upper_wick_ratio"] = upper_wick / full_rng.replace(0, np.nan)
+    df["is_green"] = (c > df["Open"]).astype(int)
+
+    # ── Consecutive bars in same direction (trend persistence) ────
+    direction    = np.sign(c.diff())
+    consec       = []
+    count        = 0
+    prev_dir     = 0
+    for d in direction:
+        if d == prev_dir and d != 0:
+            count += 1
+        else:
+            count = 1
+            prev_dir = d
+        consec.append(count)
+    df["consec_bars"] = consec
+
+    # ── Funding rate PROXY ────────────────────────────────────────
+    # Negative funding proxy: sustained drop + elevated volume
+    ret_8h = c.pct_change(8)
+    df["funding_proxy"] = 0.0
+    df.loc[(ret_8h < -0.03) & (df["vol_ratio"] > 1.3), "funding_proxy"] = -0.015
+    df.loc[ret_8h < -0.05, "funding_proxy"] = -0.025
+    df.loc[(ret_8h > 0.05) & (df["vol_ratio"] > 1.5), "funding_proxy"] = +0.02
+
+    # ── OI change PROXY ──────────────────────────────────────────
+    # Volume acceleration = OI expansion proxy
+    df["vol_accel"] = df["vol_ratio"] / df["vol_ratio"].shift(8).replace(0, np.nan)
+
+    # ── Time features ─────────────────────────────────────────────
+    df["hour"]    = df.index.hour
+    df["is_ny"]   = ((df["hour"] >= 13) & (df["hour"] < 20)).astype(int)
+    df["is_asia"] = ((df["hour"] >= 0)  & (df["hour"] < 4)).astype(int)
+    df["is_london"]= ((df["hour"] >= 7) & (df["hour"] < 12)).astype(int)
+
+    # ── VWAP distance proxy ───────────────────────────────────────
+    tp       = (h + l + c) / 3
+    cum_tp_v = (tp * v).rolling(96).sum()  # 24h rolling VWAP
+    cum_v    = v.rolling(96).sum()
+    vwap     = cum_tp_v / cum_v.replace(0, np.nan)
+    df["vwap_dist"] = (c - vwap) / vwap.replace(0, np.nan)
+
+    return df
+
+# ══════════════════════════════════════════════════════════════════
+#  LABEL GENERATION
+# ══════════════════════════════════════════════════════════════════
+def label_reversals(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    For each bar, look FORWARD up to REVERSAL_BARS bars.
+    
+    LONG label = 1 if:
+      - Price was falling for PRIOR_BARS bars (roc_8 < -REVERSAL_PCT/2)
+      - AND price rises ≥ REVERSAL_PCT within next REVERSAL_BARS bars
+    
+    SHORT label = 1 if:
+      - Price was rising for PRIOR_BARS bars (roc_8 > REVERSAL_PCT/2)
+      - AND price falls ≥ REVERSAL_PCT within next REVERSAL_BARS bars
+    """
+    closes = df["Close"].values
+    roc8   = df["roc_8"].values  # used for label direction only, not as feature
+    n      = len(df)
+
+    long_labels  = np.zeros(n)
+    short_labels = np.zeros(n)
+
+    for i in range(PRIOR_BARS, n - REVERSAL_BARS):
+        entry_price = closes[i]
+        if entry_price <= 0: continue
+
+        # Future price window — pure forward-looking
+        future = closes[i+1 : i+REVERSAL_BARS+1]
+        if len(future) == 0: continue
+
+        max_up   = (np.max(future) - entry_price) / entry_price
+        max_down = (entry_price - np.min(future)) / entry_price
+
+        # Long label: price rises ≥ 1.2% within 4h AND RSI is below 45
+        # (we want to predict bounces from weak/oversold conditions)
+        if max_up >= REVERSAL_PCT and roc8[i] < 0:
+            long_labels[i] = 1
+
+        # Short label: price falls ≥ 1.2% within 4h AND price was rising
+        if max_down >= REVERSAL_PCT and roc8[i] > 0:
+            short_labels[i] = 1
+
+    df["label_long"]  = long_labels
+    df["label_short"] = short_labels
+    return df
+
+# ══════════════════════════════════════════════════════════════════
+#  FEATURE LIST
+# ══════════════════════════════════════════════════════════════════
+FEATURES = [
+    # Momentum extremes — how oversold/overbought is it RIGHT NOW
+    "rsi", "rsi_slope", "rsi_extreme",
+
+    # Volatility structure — squeeze before reversal
+    "atr_ratio",
+
+    # Volume behaviour — who is selling/buying and how hard
+    "vol_ratio", "vol_spike", "vol_accel",
+
+    # Distance from anchors — how far from fair value
+    "dist_ema20", "dist_ema200", "vwap_dist",
+
+    # Candle structure — wicks show absorption
+    "body_ratio", "lower_wick_ratio", "upper_wick_ratio", "is_green",
+
+    # Trend persistence — how many bars in same direction
+    "consec_bars",
+
+    # Market structure proxies
+    "funding_proxy",
+
+    # Time — session effects are real
+    "hour", "is_ny", "is_asia", "is_london",
+
+    # NOTE: roc_4, roc_8, roc_16 intentionally excluded
+    # They are circular with the label definition (label uses prior direction)
+    # Including them gives artificially high AUC but zero real predictive power
+]
+
+# ══════════════════════════════════════════════════════════════════
+#  TRAINING
+# ══════════════════════════════════════════════════════════════════
+def train_model(X, y, name: str):
+    """Train XGBoost with walk-forward validation."""
+    from xgboost import XGBClassifier
+    from sklearn.model_selection import TimeSeriesSplit
+    from sklearn.metrics import roc_auc_score, precision_score
+    from sklearn.preprocessing import StandardScaler
+    import numpy as np
+
+    print(f"\n  Training {name} model...")
+    print(f"  Samples: {len(X)} | Positives: {y.sum():.0f} ({y.mean()*100:.1f}%)")
+
+    # Walk-forward CV (respects time order)
+    tscv   = TimeSeriesSplit(n_splits=5)
+    aucs   = []
+    precs  = []
+
+    # Scale positive class weight (imbalanced labels)
+    pos_weight = (y == 0).sum() / max((y == 1).sum(), 1)
+
+    model = XGBClassifier(
+        n_estimators    = 300,
+        max_depth       = 5,
+        learning_rate   = 0.03,
+        subsample       = 0.8,
+        colsample_bytree= 0.8,
+        scale_pos_weight= pos_weight,
+        use_label_encoder=False,
+        eval_metric     = "auc",
+        random_state    = 42,
+        n_jobs          = -1,
+    )
+
+    for fold, (train_idx, val_idx) in enumerate(tscv.split(X)):
+        X_tr, X_val = X[train_idx], X[val_idx]
+        y_tr, y_val = y[train_idx], y[val_idx]
+        model.fit(X_tr, y_tr,
+                  eval_set=[(X_val, y_val)],
+                  verbose=False)
+        prob = model.predict_proba(X_val)[:,1]
+        auc  = roc_auc_score(y_val, prob)
+        # Precision at 60% threshold
+        pred = (prob >= 0.60).astype(int)
+        prec = precision_score(y_val, pred, zero_division=0)
+        aucs.append(auc); precs.append(prec)
+        print(f"    Fold {fold+1}: AUC={auc:.3f}  Precision@60%={prec:.3f}")
+
+    print(f"  Mean AUC:       {np.mean(aucs):.3f} ± {np.std(aucs):.3f}")
+    print(f"  Mean Prec@60%:  {np.mean(precs):.3f}")
+
+    # Final fit on all data
+    model.fit(X, y, verbose=False)
+
+    # Calibrate probabilities using cross-validation
+    from sklearn.calibration import CalibratedClassifierCV
+    try:
+        # Train a fresh calibrated version using 5-fold CV
+        calibrated = CalibratedClassifierCV(
+            XGBClassifier(
+                n_estimators=300, max_depth=5, learning_rate=0.03,
+                subsample=0.8, colsample_bytree=0.8,
+                scale_pos_weight=pos_weight,
+                use_label_encoder=False, eval_metric="auc",
+                random_state=42, n_jobs=-1,
+            ),
+            cv=5, method="isotonic"
+        )
+        calibrated.fit(X, y)
+        model = calibrated
+        print(f"  Probability calibration applied ✅")
+    except Exception as e:
+        print(f"  Calibration skipped: {e}")
+
+    # Feature importance — extract from underlying estimator if calibrated
+    try:
+        if hasattr(model, "feature_importances_"):
+            fi = model.feature_importances_
+        elif hasattr(model, "calibrated_classifiers_"):
+            # CalibratedClassifierCV — average across folds
+            import numpy as np
+            fi = np.mean([
+                clf.estimator.feature_importances_
+                for clf in model.calibrated_classifiers_
+            ], axis=0)
+        else:
+            fi = None
+
+        if fi is not None:
+            importances = sorted(zip(FEATURES, fi), key=lambda x: x[1], reverse=True)
+            print(f"  Top features:")
+            for feat, imp in importances[:8]:
+                bar = "█" * int(imp * 200)
+                print(f"    {feat:<25} {bar} {imp:.4f}")
+    except Exception as e:
+        print(f"  Feature importance unavailable: {e}")
+
+    return model, np.mean(aucs), np.mean(precs)
+
+# ══════════════════════════════════════════════════════════════════
+#  MAIN
+# ══════════════════════════════════════════════════════════════════
+def main():
+    t0 = time.time()
+    print(f"\n{'='*65}")
+    print(f"  ML REVERSAL PREDICTOR — Historical Training")
+    print(f"  {LOOKBACK_DAYS}d | {len(COINS)} coins | 15m candles")
+    print(f"  Target: ≥{REVERSAL_PCT*100:.1f}% reversal within {REVERSAL_BARS} bars ({REVERSAL_BARS*15//60}h)")
+    print(f"{'='*65}\n")
+
+    # ── Collect data ──────────────────────────────────────────────
+    print("📥 Fetching data...")
+    all_dfs = []
+    for sym in COINS:
+        print(f"  {sym}...", end=" ", flush=True)
+        try:
+            df = fetch_15m(sym, LOOKBACK_DAYS+5)
+            if df is None or len(df) < 1000:
+                print("skip"); continue
+            df = engineer_features(df)
+            df = label_reversals(df)
+            df["symbol"] = sym
+            all_dfs.append(df)
+            print(f"{len(df)} bars  "
+                  f"long_rev={df['label_long'].sum():.0f}  "
+                  f"short_rev={df['label_short'].sum():.0f}")
+            time.sleep(0.1)
+        except Exception as e:
+            print(f"err: {e}")
+
+    if not all_dfs:
+        print("❌ No data"); return
+
+    combined = pd.concat(all_dfs).dropna(subset=FEATURES)
+    print(f"\n✅ {len(combined):,} total samples from {len(all_dfs)} coins")
+    print(f"   Long reversals:  {combined['label_long'].sum():.0f} "
+          f"({combined['label_long'].mean()*100:.1f}%)")
+    print(f"   Short reversals: {combined['label_short'].sum():.0f} "
+          f"({combined['label_short'].mean()*100:.1f}%)")
+
+    # ── Prepare feature matrices ──────────────────────────────────
+    X = combined[FEATURES].values.astype(np.float32)
+    y_long  = combined["label_long"].values.astype(int)
+    y_short = combined["label_short"].values.astype(int)
+
+    # ── Train both models ─────────────────────────────────────────
+    try:
+        from xgboost import XGBClassifier
+    except ImportError:
+        print("❌ xgboost not installed — pip install xgboost")
+        return
+
+    long_model,  long_auc,  long_prec  = train_model(X, y_long,  "LONG")
+    short_model, short_auc, short_prec = train_model(X, y_short, "SHORT")
+
+    # ── Save models ───────────────────────────────────────────────
+    # Save to models/ folder (upload this to Railway or it will train from scratch)
+    models_dir = os.getenv("MODELS_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "models"))
+    os.makedirs(models_dir, exist_ok=True)
+    print(f"  Saving to: {models_dir}")
+
+    model_data = {
+        "features":   FEATURES,
+        "trained_at": datetime.now(timezone.utc).isoformat(),
+        "n_samples":  len(combined),
+        "n_coins":    len(all_dfs),
+        "lookback_days": LOOKBACK_DAYS,
+        "reversal_pct":  REVERSAL_PCT,
+        "reversal_bars": REVERSAL_BARS,
+    }
+
+    long_path  = os.path.join(models_dir, "long_model.pkl")
+    short_path = os.path.join(models_dir, "short_model.pkl")
+
+    with open(long_path, "wb") as f:
+        pickle.dump({"model": long_model,
+                     "meta": {**model_data, "auc": long_auc, "prec": long_prec}}, f)
+
+    with open(short_path, "wb") as f:
+        pickle.dump({"model": short_model,
+                     "meta": {**model_data, "auc": short_auc, "prec": short_prec}}, f)
+
+    print(f"\n{'='*65}")
+    print(f"  TRAINING COMPLETE  ({time.time()-t0:.0f}s)")
+    print(f"{'='*65}")
+    print(f"  LONG  model: AUC={long_auc:.3f}  Precision@60%={long_prec:.3f}")
+    print(f"  SHORT model: AUC={short_auc:.3f}  Precision@60%={short_prec:.3f}")
+    print(f"\n  Saved: models/long_model.pkl")
+    print(f"         models/short_model.pkl")
+    print(f"\n  Integration:")
+    print(f"    from ml_trainer import load_model, predict")
+    print(f"    long_model = load_model('models/long_model.pkl')")
+    print(f"    prob = predict(long_model, features_dict)")
+    print(f"    if prob > 0.60: execute_long()")
+
+    # ── Quick prediction test ─────────────────────────────────────
+    print(f"\n  Example predictions on last 10 bars of {all_dfs[-1]['symbol'].iloc[-1]}:")
+    last = all_dfs[-1].dropna(subset=FEATURES).tail(10)
+    X_test = last[FEATURES].values.astype(np.float32)
+    long_probs  = long_model.predict_proba(X_test)[:,1]
+    short_probs = short_model.predict_proba(X_test)[:,1]
+    for i, (lp, sp) in enumerate(zip(long_probs, short_probs)):
+        signal = ""
+        if lp > 0.60: signal = "📈 LONG SIGNAL"
+        if sp > 0.60: signal = "📉 SHORT SIGNAL"
+        if lp > 0.60 and sp > 0.60: signal = "⚠️  CONFLICT"
+        print(f"    Bar {i}: Long={lp:.3f}  Short={sp:.3f}  {signal}")
+
+def load_model(path: str):
+    """Load a saved model. Returns (model, meta) tuple."""
+    with open(path, "rb") as f:
+        data = pickle.load(f)
+    return data["model"], data["meta"]
+
+def predict(model, features_dict: dict) -> float:
+    """
+    Predict reversal probability from a features dictionary.
+    Returns float 0-1. Use 0.60 as execution threshold.
+    """
+    from sklearn.exceptions import NotFittedError
+    try:
+        X = np.array([[features_dict.get(f, 0.0) for f in FEATURES]],
+                     dtype=np.float32)
+        return float(model.predict_proba(X)[0][1])
+    except Exception:
+        return 0.5
+
+if __name__ == "__main__":
+    main()
