@@ -125,6 +125,22 @@ def tg(msg: str) -> None:
 # ── ML Model Integration ─────────────────────────────────────────
 _long_model  = None
 _short_model = None
+_long_meta   = {}
+_short_meta  = {}
+
+# Orderflow features — what the LIVE retrained model uses
+ORDERFLOW_FEATURES = ["ob_ratio","large_trades","funding",
+                      "oi_change","btc_dom_mom","vwap_dist"]
+
+# OHLCV features — what the pre-trained historical model uses
+OHLCV_FEATURES = [
+    "rsi","rsi_slope","rsi_extreme","atr_ratio",
+    "vol_ratio","vol_spike","vol_accel",
+    "dist_ema20","dist_ema200","vwap_dist",
+    "body_ratio","lower_wick_ratio","upper_wick_ratio","is_green",
+    "consec_bars","funding_proxy",
+    "hour","is_ny","is_asia","is_london",
+]
 
 def _load_ml_models():
     """Load pre-trained reversal prediction models if available."""
@@ -159,13 +175,26 @@ def _load_ml_models():
         if _os.path.exists(long_path):
             with open(long_path, "rb") as f:
                 data = pickle.load(f)
-                _long_model = data["model"]
-            print(f"✅ Long ML model loaded ({data['meta']['n_samples']:,} samples)")
+            global _long_model, _long_meta
+            _long_model = data["model"]
+            _long_meta  = data.get("meta", {})
+            n = _long_meta.get("n_samples", "?")
+            auc = _long_meta.get("auc", 0)
+            feats = _long_meta.get("features", OHLCV_FEATURES)
+            ftype = "orderflow" if feats == ORDERFLOW_FEATURES else "OHLCV"
+            print(f"✅ Long ML model loaded ({n:,} samples, AUC={auc:.3f}, features={ftype})")
+
         if _os.path.exists(short_path):
             with open(short_path, "rb") as f:
                 data = pickle.load(f)
-                _short_model = data["model"]
-            print(f"✅ Short ML model loaded ({data['meta']['n_samples']:,} samples)")
+            global _short_model, _short_meta
+            _short_model = data["model"]
+            _short_meta  = data.get("meta", {})
+            n = _short_meta.get("n_samples", "?")
+            auc = _short_meta.get("auc", 0)
+            feats = _short_meta.get("features", OHLCV_FEATURES)
+            ftype = "orderflow" if feats == ORDERFLOW_FEATURES else "OHLCV"
+            print(f"✅ Short ML model loaded ({n:,} samples, AUC={auc:.3f}, features={ftype})")
         # Also check for live retrained models (take priority)
         for mode, path_key in [("LONG", "long"), ("SHORT", "short")]:
             live_path = _os.path.join(MODELS_DIR, f"live_{path_key}_model.pkl")
@@ -201,29 +230,38 @@ def _load_ml_models():
 
 def _ml_score(direction: str, features: dict) -> float:
     """
-    Score a signal using the pre-trained ML model.
-    Returns probability 0-1. Above 0.65 = high conviction.
-    Returns 0.5 if no model loaded (neutral — don't block signal).
+    Score a signal using the ML model.
+    Auto-detects whether this is a live (orderflow) or historical (OHLCV) model
+    based on the feature set stored in model metadata.
+    Returns probability 0-1. Above 0.55 = execute.
+    Returns 0.5 if no model loaded (neutral).
     """
     model = _long_model if direction == "LONG" else _short_model
+    meta  = _long_meta  if direction == "LONG" else _short_meta
     if model is None:
-        return 0.5  # no model = neutral
+        return 0.5
+
     try:
         import numpy as np
-        # Feature order must match ml_trainer.py FEATURES list
-        feat_order = [
-            "rsi", "rsi_slope", "rsi_extreme",
-            "atr_ratio",
-            "vol_ratio", "vol_spike", "vol_accel",
-            "dist_ema20", "dist_ema200", "vwap_dist",
-            "body_ratio", "lower_wick_ratio", "upper_wick_ratio", "is_green",
-            "consec_bars",
-            "funding_proxy",
-            "hour", "is_ny", "is_asia", "is_london",
-        ]
+
+        # Auto-detect feature set from model metadata
+        # Live retrained models store their feature list in meta
+        stored_features = meta.get("features", None)
+
+        if stored_features and stored_features == ORDERFLOW_FEATURES:
+            # LIVE model — trained on real orderflow outcomes
+            feat_order = ORDERFLOW_FEATURES
+        elif stored_features:
+            # Whatever features the model was trained on
+            feat_order = stored_features
+        else:
+            # Pre-trained historical model — uses OHLCV features
+            feat_order = OHLCV_FEATURES
+
         X = np.array([[features.get(f, 0.0) for f in feat_order]], dtype=np.float32)
         prob = float(model.predict_proba(X)[0][1])
         return prob
+
     except Exception as e:
         print(f"  [ML score error] {e}")
         return 0.5
@@ -870,6 +908,89 @@ class OrderFlowScanner:
             except Exception as e:
                 print(f"  Executor error: {e}")
 
+    def _daily_summary(self):
+        """Send a daily summary at midnight UTC."""
+        try:
+            conn = sqlite3.connect(DB_PATH)
+
+            # Signals fired today
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            signals_today = conn.execute(
+                "SELECT COUNT(*) FROM signals WHERE ts LIKE ?", (f"{today}%",)
+            ).fetchone()[0]
+
+            # Trades executed (non-paper)
+            trades_today = conn.execute(
+                """SELECT COUNT(*), 
+                   SUM(CASE WHEN outcome='WIN' THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN outcome='LOSS' THEN 1 ELSE 0 END),
+                   AVG(pnl_pct)
+                   FROM signals 
+                   WHERE ts LIKE ? AND outcome IS NOT NULL
+                   AND direction NOT LIKE 'PAPER%'""",
+                (f"{today}%",)
+            ).fetchone()
+            n_trades = trades_today[0] or 0
+            n_wins   = trades_today[1] or 0
+            n_loss   = trades_today[2] or 0
+            avg_pnl  = trades_today[3] or 0
+
+            # All-time stats
+            all_time = conn.execute(
+                """SELECT COUNT(*),
+                   SUM(CASE WHEN outcome='WIN' THEN 1 ELSE 0 END),
+                   SUM(pnl_pct)
+                   FROM signals WHERE outcome IS NOT NULL
+                   AND direction NOT LIKE 'PAPER%'"""
+            ).fetchone()
+            total_trades = all_time[0] or 0
+            total_wins   = all_time[1] or 0
+            total_pnl    = all_time[2] or 0
+            conn.close()
+
+            # Current wallet balance
+            balance_str = "?"
+            try:
+                if self.executor and hasattr(self.executor, 'client'):
+                    bal = self.executor.client.get_balance()
+                    if bal: balance_str = f"${bal:.2f}"
+            except: pass
+
+            wr_today = f"{n_wins/n_trades*100:.0f}%" if n_trades > 0 else "—"
+            wr_all   = f"{total_wins/total_trades*100:.0f}%" if total_trades > 0 else "—"
+
+            # ML status
+            ml_trades = self.ml._count_completed()
+            ml_status = (f"Active ✅ ({ml_trades} trades trained)"
+                         if self.ml.model else
+                         f"Warming up ({ml_trades}/{ML_MIN_SAMPLES})")
+
+            emoji = "P" if MODE == "LONG" else "Q"
+            e1 = "\U0001f4c8" if MODE == "LONG" else "\U0001f4c9"
+            lines = [
+                f"{e1} <b>Daily Summary [{MODE}] — {today}</b>",
+                "",
+                f"\U0001f4b0 Wallet: <b>{balance_str} USDT</b>",
+                "",
+                "<b>Today:</b>",
+                f"  Signals scanned: {signals_today}",
+                f"  Trades executed: {n_trades}",
+                f"  Wins / Losses:   {n_wins} / {n_loss}",
+                f"  Win rate:        {wr_today}",
+                f"  Avg P&L:         {avg_pnl*100:+.2f}%",
+                "",
+                "<b>All time:</b>",
+                f"  Total trades:    {total_trades}",
+                f"  Win rate:        {wr_all}",
+                f"  Total P&L:       {total_pnl*100:+.2f}%",
+                "",
+                f"<b>ML Engine:</b> {ml_status}",
+                f"<b>BTC Regime:</b> {get_btc_regime()}",
+            ]
+            tg("\n".join(lines))
+        except Exception as e:
+            print(f"  [Summary error] {e}")
+
     def run(self):
         print(f"\n{'='*60}")
         print(f"  ORDERFLOW MOMENTUM SCANNER [{MODE} BOT]")
@@ -904,6 +1025,17 @@ class OrderFlowScanner:
             try:
                 self.cycle += 1
                 signals_this_cycle = 0
+                now_utc = datetime.now(timezone.utc)
+                now_h   = now_utc.hour
+                now_m   = now_utc.minute
+
+                # Daily summary at midnight UTC
+                if now_h == 0 and now_m == 0:
+                    if time.time() - getattr(self, "_last_summary", 0) > 3600:
+                        self._last_summary = time.time()
+                        threading.Thread(
+                            target=self._daily_summary, daemon=True
+                        ).start()
 
                 # ML retrain check
                 if self.ml.should_retrain():
