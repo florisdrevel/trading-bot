@@ -345,19 +345,22 @@ def update_outcome(signal_id: int, outcome: str, pnl_pct: float, hold_min: float
 
 def get_orderbook_imbalance(symbol: str) -> float:
     """
-    Fetch Binance order book and compute bid/ask pressure ratio.
-    Ratio > 3.0 = strong buy pressure (bids dominate asks)
-    Ratio < 0.33 = strong sell pressure (asks dominate bids)
+    Fetch Binance FUTURES order book and compute bid/ask pressure ratio.
+    Uses fapi.binance.com (perpetual futures) not spot API.
+    Ratio > 3.0 = strong buy pressure
+    Ratio < 0.33 = strong sell pressure
     """
     try:
-        url = f"https://api.binance.com/api/v3/depth"
+        url = "https://fapi.binance.com/fapi/v1/depth"
         r = requests.get(url, params={"symbol": symbol, "limit": 20}, timeout=3)
         data = r.json()
-        bid_vol = sum(float(b[1]) * float(b[0]) for b in data.get("bids", []))
-        ask_vol = sum(float(a[1]) * float(a[0]) for a in data.get("asks", []))
+        if "bids" not in data or "asks" not in data:
+            return 1.0
+        bid_vol = sum(float(b[1]) * float(b[0]) for b in data["bids"])
+        ask_vol = sum(float(a[1]) * float(a[0]) for a in data["asks"])
         if ask_vol <= 0: return 1.0
         return round(bid_vol / ask_vol, 3)
-    except:
+    except Exception as e:
         return 1.0
 
 def get_large_trades(symbol: str, min_usd: float = 50_000, minutes: int = 5) -> dict:
@@ -366,7 +369,7 @@ def get_large_trades(symbol: str, min_usd: float = 50_000, minutes: int = 5) -> 
     Returns: {buy_count, sell_count, buy_vol, sell_vol}
     """
     try:
-        url = "https://api.binance.com/api/v3/trades"
+        url = "https://fapi.binance.com/fapi/v1/trades"
         r = requests.get(url, params={"symbol": symbol, "limit": 500}, timeout=3)
         trades = r.json()
         cutoff = time.time() * 1000 - minutes * 60 * 1000
@@ -422,7 +425,7 @@ def get_btc_dominance_momentum() -> float:
     try:
         # Fast proxy: BTC 1h return vs ETH 1h return
         # If BTC outperforms ETH → dominance rising → bearish for alts
-        url = "https://api.binance.com/api/v3/ticker/24hr"
+        url = "https://fapi.binance.com/fapi/v1/ticker/24hr"
         btc = requests.get(url, params={"symbol":"BTCUSDT"}, timeout=3).json()
         eth = requests.get(url, params={"symbol":"ETHUSDT"}, timeout=3).json()
         btc_chg = float(btc.get("priceChangePercent", 0))
@@ -435,7 +438,7 @@ def get_btc_dominance_momentum() -> float:
 def get_vwap(symbol: str) -> float:
     """VWAP from last 24h of 5m candles."""
     try:
-        url = "https://api.binance.com/api/v3/klines"
+        url = "https://fapi.binance.com/fapi/v1/klines"
         r = requests.get(url, params={
             "symbol": symbol, "interval": "5m", "limit": 288
         }, timeout=3)
@@ -738,7 +741,7 @@ class OrderFlowScanner:
             price = vwap  # approximate — refine with ticker
             try:
                 ticker = requests.get(
-                    "https://api.binance.com/api/v3/ticker/price",
+                    "https://fapi.binance.com/fapi/v1/ticker/price",
                     params={"symbol": symbol}, timeout=2
                 ).json()
                 price = float(ticker["price"])
@@ -779,7 +782,7 @@ class OrderFlowScanner:
             # Fetch quick 1h OHLCV features
             try:
                 r1h = requests.get(
-                    "https://api.binance.com/api/v3/klines",
+                    "https://fapi.binance.com/fapi/v1/klines",
                     params={"symbol": symbol, "interval": "1h", "limit": 30},
                     timeout=3
                 ).json()
