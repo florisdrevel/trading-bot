@@ -353,6 +353,30 @@ class Scanner:
 
     def _cool(self, sym): return time.time() - self.cooldowns.get(sym, 0) < COOLDOWN_S
 
+    def _opposite_active(self, sym, direction):
+        """True if the OTHER bot direction has traded this symbol recently.
+        Reads a shared lock file to coordinate between LONG and SHORT bot processes."""
+        try:
+            lock_path = os.path.join(_DATA_DIR, f"active_{sym}.json")
+            if not os.path.exists(lock_path): return False
+            with open(lock_path) as f:
+                data = json.load(f)
+            # Block if opposite direction traded within 2x cooldown
+            if data.get("direction") != direction:
+                age = time.time() - data.get("ts", 0)
+                if age < COOLDOWN_S * 2:
+                    return True
+        except: pass
+        return False
+
+    def _write_active(self, sym, direction):
+        """Write shared lock so the other bot knows this symbol/direction is active."""
+        try:
+            lock_path = os.path.join(_DATA_DIR, f"active_{sym}.json")
+            with open(lock_path, "w") as f:
+                json.dump({"direction": direction, "ts": time.time(), "mode": MODE}, f)
+        except: pass
+
     def _track_outcomes(self):
         """
         Background thread — polls open signals every 60 s and marks WIN/LOSS.
@@ -387,6 +411,14 @@ class Scanner:
                         continue  # skip this tick, retry next loop
 
                     # Evaluate outcome
+                    # Guard: skip if sl/tp weren't written yet (race condition)
+                    if sl == 0 or tp == 0:
+                        continue
+
+                    # Guard: don't evaluate for at least 2 minutes after signal
+                    if age_min < 2:
+                        continue
+
                     hit_tp  = (direction == "LONG"  and price >= tp) or \
                               (direction == "SHORT" and price <= tp)
                     hit_sl  = (direction == "LONG"  and price <= sl) or \
@@ -502,26 +534,15 @@ class Scanner:
             else:
                 print(f"  [{symbol}] ⏭ G6:ML {prob:.3f} (bypassed — model warming {ml_n}/{ML_MIN_SAMPLES}) — ALL GATES PASSED 🔥")
 
-            # Log signal
+            # Log signal — compute sl/tp FIRST so they're written atomically
+            sl = price*(1-SL_PCT) if direction=="LONG" else price*(1+SL_PCT)
+            tp = price*(1+TP_PCT) if direction=="LONG" else price*(1-TP_PCT)
             db_row = {"ts": datetime.now(timezone.utc).isoformat(),
                       "symbol": symbol, "direction": direction,
-                      "entry": price, "sl": 0, "tp": 0,
+                      "entry": price, "sl": sl, "tp": tp,
                       **features, "ml_prob": prob,
                       "outcome": None, "pnl_pct": None, "hold_min": None}
             log_signal(db_row)
-
-            sl = price*(1-SL_PCT) if direction=="LONG" else price*(1+SL_PCT)
-            tp = price*(1+TP_PCT) if direction=="LONG" else price*(1-TP_PCT)
-
-            # Patch sl/tp into db row now that we have them
-            try:
-                conn = sqlite3.connect(DB_PATH)
-                conn.execute(
-                    "UPDATE signals SET sl=?, tp=? WHERE ts=? AND symbol=? AND outcome IS NULL",
-                    (sl, tp, db_row["ts"], symbol)
-                )
-                conn.commit(); conn.close()
-            except: pass
 
             return {"symbol": symbol, "direction": direction,
                     "entry": price, "sl": sl, "tp": tp,
@@ -533,6 +554,7 @@ class Scanner:
 
     def _fire(self, sig):
         self.cooldowns[sig["symbol"]] = time.time()
+        self._write_active(sig["symbol"], sig["direction"])
         e = "📈" if sig["direction"]=="LONG" else "📉"
         tg(f"{e} <b>ORDERFLOW {sig['direction']} — {sig['symbol']}</b>\n\n"
            f"Entry  <b>${sig['entry']:.6g}</b>\n"
