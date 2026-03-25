@@ -131,15 +131,30 @@ def _load_ml_models():
     global _long_model, _short_model
     try:
         import pickle
-        # Check persistent volume first, then local models/ folder
         base = os.path.dirname(os.path.abspath(__file__))
-        long_path  = os.path.join(MODELS_DIR, "long_model.pkl")
-        short_path = os.path.join(MODELS_DIR, "short_model.pkl")
-        # Fallback to local folder (for first deploy with pre-trained models)
-        if not os.path.exists(long_path):
-            long_path  = os.path.join(base, "models", "long_model.pkl")
-        if not os.path.exists(short_path):
-            short_path = os.path.join(base, "models", "short_model.pkl")
+
+        # Search all possible locations in priority order
+        search_dirs = [
+            MODELS_DIR,                           # /app/data/models (volume)
+            os.path.join(base, "models"),         # /app/models (repo)
+            "/app/models",                        # Railway absolute path
+            "/app/data/models",                   # Volume absolute path
+            os.path.join(os.getcwd(), "models"),  # Working directory
+        ]
+
+        def find_model(filename):
+            for d in search_dirs:
+                p = os.path.join(d, filename)
+                if os.path.exists(p):
+                    print(f"  Found {filename} at: {p}")
+                    return p
+            print(f"  {filename} not found. Searched:")
+            for d in search_dirs:
+                print(f"    {os.path.join(d, filename)}")
+            return None
+
+        long_path  = find_model("long_model.pkl")
+        short_path = find_model("short_model.pkl")
         if os.path.exists(long_path):
             with open(long_path, "rb") as f:
                 data = pickle.load(f)
@@ -618,6 +633,21 @@ class OrderFlowScanner:
             print(f"✅ Executor connected [{MODE} mode]")
         except Exception as e:
             print(f"⚠️  Executor: {e}")
+
+        # Debug: show all files Railway can see
+        import glob
+        print(f"  [ML] Scanning for model files...")
+        for pattern in ["/app/models/*.pkl", "/app/data/models/*.pkl",
+                        "models/*.pkl", "/app/*.pkl"]:
+            hits = glob.glob(pattern)
+            for h in hits:
+                sz = os.path.getsize(h)
+                print(f"  [ML] Found: {h} ({sz/1024:.0f} KB)")
+        print(f"  [ML] MODELS_DIR = {MODELS_DIR}")
+        print(f"  [ML] cwd = {os.getcwd()}")
+
+        # Load pre-trained ML models
+        _load_ml_models()
 
     def _is_cooling(self, sym: str) -> bool:
         return time.time() - self.cooldowns.get(sym, 0) < COOLDOWN_S
