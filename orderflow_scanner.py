@@ -484,17 +484,23 @@ class Scanner:
                 return None
 
             # ML gate
-            # Threshold: 0.45 (was 0.55) — OHLCV model scores low on orderflow setups
-            # by design; once 100 live trades accumulate it retrains on real features.
-            # At 0.45 we're asking "is this not obviously bad" rather than "is this great".
+            # BYPASSED: OHLCV model expects 20 OHLCV features; we're passing 6 orderflow
+            # features, so 14 inputs are always 0.0 → every coin scores identically (~0.037).
+            # The model is feature-blind until it retrains on live orderflow data (needs 100
+            # completed trades). G1+G2+G3 are sufficient signal quality gates for now.
             features = {"ob_ratio": ob, "large_trades": lt_n, "funding": funding,
                         "oi_change": oi, "btc_dom_mom": dom, "vwap_dist": vwap_dist}
             prob = ml_score(direction, features)
-            ml_threshold = 0.45
-            if prob < ml_threshold and (_long_model or _short_model):
-                print(f"  [{symbol}] ❌ G6:ML prob {prob:.3f} < {ml_threshold}")
-                return None
-            print(f"  [{symbol}] ✅ G6:ML {prob:.3f} — ALL GATES PASSED 🔥")
+            ml_n = count_completed()
+            if ml_n >= ML_MIN_SAMPLES and (_long_model or _short_model):
+                # Only enforce ML gate once model has retrained on real orderflow data
+                ml_threshold = 0.55
+                if prob < ml_threshold:
+                    print(f"  [{symbol}] ❌ G6:ML prob {prob:.3f} < {ml_threshold}")
+                    return None
+                print(f"  [{symbol}] ✅ G6:ML {prob:.3f} — ALL GATES PASSED 🔥")
+            else:
+                print(f"  [{symbol}] ⏭ G6:ML {prob:.3f} (bypassed — model warming {ml_n}/{ML_MIN_SAMPLES}) — ALL GATES PASSED 🔥")
 
             # Log signal
             db_row = {"ts": datetime.now(timezone.utc).isoformat(),
