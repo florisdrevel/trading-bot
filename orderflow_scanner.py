@@ -385,43 +385,6 @@ def get_btc_dominance_momentum() -> float:
     except:
         return 50.0
 
-def get_liquidation_levels(symbol: str, direction: str) -> bool:
-    """
-    Check CoinGlass liquidation heatmap data.
-    Returns True if there are significant liquidation clusters
-    in the signal direction (confirming forced move potential).
-    Uses the free CoinGlass API endpoint.
-    """
-    try:
-        # CoinGlass free tier — liquidation data
-        coin = symbol.replace("USDT", "")
-        url  = "https://open-api.coinglass.com/public/v2/liquidation_ex"
-        r = requests.get(url, params={
-            "ex": "Binance", "pair": f"{coin}USDT_UMCBL",
-            "interval": "1h", "limit": 2
-        }, headers={"coinglassSecret": os.getenv("COINGLASS_KEY", "")},
-        timeout=4)
-        data = r.json()
-
-        if data.get("code") != "0":
-            return True  # API unavailable — don't block signal
-
-        items = data.get("data", [])
-        if not items: return True
-
-        latest = items[-1]
-        long_liq  = float(latest.get("longLiquidationUsd", 0))
-        short_liq = float(latest.get("shortLiquidationUsd", 0))
-
-        # For LONG signal: recent short liquidations = shorts squeezed = bullish
-        if direction == "LONG"  and short_liq > 500_000: return True
-        if direction == "SHORT" and long_liq  > 500_000: return True
-
-        # No significant liquidations but don't block (just not confirmed)
-        return True
-    except:
-        return True  # Never block on API failure
-
 def get_vwap(symbol: str) -> float:
     """VWAP from last 24h of 5m candles."""
     try:
@@ -711,10 +674,7 @@ class OrderFlowScanner:
             if direction=="LONG"  and oi_chg < OI_CHANGE_LONG:   return None
             if direction=="SHORT" and oi_chg > OI_CHANGE_SHORT:   return None
 
-            # 5b. CoinGlass liquidation confirmation (6th gate)
-            # Confirms forced liquidations are driving the move
-            liq_confirmed = get_liquidation_levels(symbol, direction)
-            if not liq_confirmed: return None
+            # Gate 6 (CoinGlass) removed — ML model handles this filtering
 
             # 5. Price near VWAP (not overextended)
             vwap = get_vwap(symbol)
