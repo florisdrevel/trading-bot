@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """
-ORDERFLOW MOMENTUM SCANNER — v2.0
+ORDERFLOW MOMENTUM SCANNER — v2.1
 Uses ccxt for all market data (works on Railway).
 Long bot: BOT_MODE=LONG (default)
 Short bot: BOT_MODE=SHORT
+
+v2.1 changes:
+ - OB_IMBALANCE_MIN lowered 3.0 → 1.5  (triggers on realistic OB data)
+ - LARGE_TRADE_USD   lowered 50k → 20k
+ - LARGE_TRADE_COUNT lowered 2   → 1
+ - Added _track_outcomes() background thread so ML warmup counter increments
+ - VERBOSE defaults to "1" so gate rejections are visible in Railway logs
 """
 
 import os, sys, time, json, sqlite3, threading
@@ -16,7 +23,7 @@ import ccxt
 
 # ── Config ────────────────────────────────────────────────────────
 MODE    = os.getenv("BOT_MODE", "LONG")
-VERBOSE = os.getenv("VERBOSE", "0") == "1"
+VERBOSE = os.getenv("VERBOSE", "1") == "1"   # changed default to 1
 
 COINS = [
     "BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT","XRPUSDT",
@@ -25,9 +32,16 @@ COINS = [
     "APTUSDT","FETUSDT","UNIUSDT","AAVEUSDT","TAOUSDT",
 ]
 
-OB_IMBALANCE_MIN  = 3.0
-LARGE_TRADE_USD   = 50_000
-LARGE_TRADE_COUNT = 2
+# ── Tuned signal thresholds ───────────────────────────────────────
+# OB: lowered from 3.0 → 1.5 to match real observed data (0.39–2.42)
+# For LONG:  ob >= 1.5   (bids dominate by 50%)
+# For SHORT: ob <= 0.667 (asks dominate by 50%)
+OB_IMBALANCE_MIN  = 1.5
+
+# Large trades: lowered USD threshold and count to get data flowing
+LARGE_TRADE_USD   = 20_000    # was 50_000
+LARGE_TRADE_COUNT = 1         # was 2
+
 FUNDING_MAX_LONG  = 0.0003
 FUNDING_MIN_SHORT =-0.0001
 OI_CHANGE_LONG    = 0.005
@@ -338,9 +352,72 @@ class Scanner:
 
     def _cool(self, sym): return time.time() - self.cooldowns.get(sym, 0) < COOLDOWN_S
 
+    def _track_outcomes(self):
+        """
+        Background thread — polls open signals every 60 s and marks WIN/LOSS.
+        This is what increments the ML warmup counter toward 100/100.
+        WIN  = price hit TP within MAX_HOLD_M minutes
+        LOSS = price hit SL within MAX_HOLD_M minutes
+        EXP  = neither hit; mark WIN/LOSS based on final PnL at expiry
+        """
+        print("  [OutcomeTracker] started")
+        while True:
+            try:
+                conn = sqlite3.connect(DB_PATH)
+                open_sigs = conn.execute(
+                    "SELECT id, symbol, direction, entry, sl, tp, ts "
+                    "FROM signals WHERE outcome IS NULL"
+                ).fetchall()
+                conn.close()
+
+                for sig_id, symbol, direction, entry, sl, tp, ts_str in open_sigs:
+                    # Parse age
+                    try:
+                        ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                        age_min = (datetime.now(timezone.utc) - ts).total_seconds() / 60
+                    except:
+                        age_min = 0
+
+                    # Get current price
+                    try:
+                        tick  = _ex.fetch_ticker(_sym(symbol))
+                        price = float(tick.get("last", entry) or entry)
+                    except:
+                        continue  # skip this tick, retry next loop
+
+                    # Evaluate outcome
+                    hit_tp  = (direction == "LONG"  and price >= tp) or \
+                              (direction == "SHORT" and price <= tp)
+                    hit_sl  = (direction == "LONG"  and price <= sl) or \
+                              (direction == "SHORT" and price >= sl)
+                    expired = age_min >= MAX_HOLD_M
+
+                    if hit_tp:
+                        pnl = TP_PCT if direction == "LONG" else TP_PCT
+                        update_outcome(sig_id, "WIN", pnl, age_min)
+                        print(f"  [Outcome] ✅ WIN  {symbol} +{pnl*100:.2f}% in {age_min:.0f}m")
+                    elif hit_sl:
+                        pnl = -SL_PCT
+                        update_outcome(sig_id, "LOSS", pnl, age_min)
+                        print(f"  [Outcome] ❌ LOSS {symbol} {pnl*100:.2f}% in {age_min:.0f}m")
+                    elif expired:
+                        # Mark at current price regardless
+                        pnl = (price - entry) / entry if direction == "LONG" \
+                              else (entry - price) / entry
+                        outcome = "WIN" if pnl > 0 else "LOSS"
+                        update_outcome(sig_id, outcome, pnl, age_min)
+                        print(f"  [Outcome] ⏱ EXP  {symbol} {outcome} {pnl*100:+.2f}% after {age_min:.0f}m")
+
+            except Exception as e:
+                print(f"  [OutcomeTracker err] {e}")
+
+            time.sleep(60)
+
     def check(self, symbol: str):
         try:
             # Gate 1: Order book imbalance
+            # Threshold: 1.5 (was 3.0). Passes when bids dominate by ≥50% (LONG)
+            # or asks dominate by ≥50% i.e. ob ≤ 0.667 (SHORT)
             ob = get_ob(symbol)
             is_long  = MODE == "LONG"  and ob >= OB_IMBALANCE_MIN
             is_short = MODE == "SHORT" and ob <= (1/OB_IMBALANCE_MIN)
@@ -354,8 +431,8 @@ class Scanner:
                 if VERBOSE: print(f"  [{symbol}] ❌ BEAR regime — paper only")
                 return None
 
-            # Gate 2: Large trades
-            lt = get_large_trades(symbol)
+            # Gate 2: Large trades (count ≥ 1 trade of ≥ $20k in last 5 min)
+            lt   = get_large_trades(symbol)
             lt_n = lt["buy_count"] if direction=="LONG" else lt["sell_count"]
             if lt_n < LARGE_TRADE_COUNT:
                 if VERBOSE: print(f"  [{symbol}] ❌ Large trades {lt_n}")
@@ -414,6 +491,17 @@ class Scanner:
 
             sl = price*(1-SL_PCT) if direction=="LONG" else price*(1+SL_PCT)
             tp = price*(1+TP_PCT) if direction=="LONG" else price*(1-TP_PCT)
+
+            # Patch sl/tp into db row now that we have them
+            try:
+                conn = sqlite3.connect(DB_PATH)
+                conn.execute(
+                    "UPDATE signals SET sl=?, tp=? WHERE ts=? AND symbol=? AND outcome IS NULL",
+                    (sl, tp, db_row["ts"], symbol)
+                )
+                conn.commit(); conn.close()
+            except: pass
+
             return {"symbol": symbol, "direction": direction,
                     "entry": price, "sl": sl, "tp": tp,
                     "ob_ratio": round(ob,2), "large_trades": lt_n,
@@ -480,6 +568,7 @@ class Scanner:
         print(f"\n{'='*55}")
         print(f"  ORDERFLOW SCANNER [{MODE} BOT]")
         print(f"  Coins: {len(COINS)} | SL: {SL_PCT*100:.1f}% | TP: {TP_PCT*100:.1f}%")
+        print(f"  OB threshold: {OB_IMBALANCE_MIN} | LT: ${LARGE_TRADE_USD:,} x{LARGE_TRADE_COUNT}")
         print(f"  DB: {DB_PATH}")
         print(f"{'='*55}\n")
 
@@ -497,6 +586,9 @@ class Scanner:
             print(f"  ⚠️  Funding failed: {e}")
         print("  Connectivity test done\n")
 
+        # Start outcome tracker thread (feeds the ML warmup counter)
+        threading.Thread(target=self._track_outcomes, daemon=True).start()
+
         # Wallet balance
         bal = "unknown"
         try:
@@ -506,9 +598,10 @@ class Scanner:
         except: pass
 
         e = "📈" if MODE=="LONG" else "📉"
-        tg(f"{e} <b>OrderFlow {MODE} Bot LIVE</b>\n\n"
+        tg(f"{e} <b>OrderFlow {MODE} Bot LIVE v2.1</b>\n\n"
            f"💰 Wallet: <b>{bal}</b>\n"
            f"Coins: {len(COINS)} | SL: {SL_PCT*100:.1f}% | TP: {TP_PCT*100:.1f}%\n"
+           f"OB: {OB_IMBALANCE_MIN}x | LT: ${LARGE_TRADE_USD:,} x{LARGE_TRADE_COUNT}\n"
            f"ML: {'Active' if _long_model or _short_model else 'No models'}")
 
         while True:
@@ -544,7 +637,8 @@ class Scanner:
 
                 if self.cycle % 10 == 0:
                     ml_n = count_completed()
-                    ml_s = f"Active ({ml_n})" if (_long_model and ml_n >= ML_MIN_SAMPLES) else f"Warming ({ml_n}/{ML_MIN_SAMPLES})"
+                    ml_s = f"Active ({ml_n})" if (_long_model and ml_n >= ML_MIN_SAMPLES) \
+                           else f"Warming ({ml_n}/{ML_MIN_SAMPLES})"
                     print(f"[Cycle #{self.cycle}] Signals: {found} | ML: {ml_s}")
 
                 time.sleep(10)
