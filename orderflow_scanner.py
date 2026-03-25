@@ -32,15 +32,7 @@ import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-# Auto-install pandas_ta at runtime (not available on PyPI for Python 3.11)
-try:
-    import pandas_ta as _pta_check
-except ImportError:
-    import subprocess as _sp
-    print("Installing pandas_ta...")
-    _sp.check_call([sys.executable, "-m", "pip", "install", "--quiet",
-        "https://github.com/twopirllc/pandas-ta/archive/refs/heads/development.tar.gz"])
-    print("pandas_ta installed ✅")
+# pandas_ta not needed — orderflow uses live API data only
 
 # ══════════════════════════════════════════════════════════════════
 #  CONFIG
