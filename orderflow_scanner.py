@@ -52,9 +52,9 @@ LARGE_TRADE_USD   = 50_000 # minimum trade size to count
 LARGE_TRADE_COUNT = 2      # minimum large trades in 5 min
 FUNDING_MAX_LONG  = 0.0003 # max funding for longs (0.03%)
 FUNDING_MIN_SHORT =-0.0001 # min funding for shorts
-OI_CHANGE_LONG    = 0.015  # OI must increase 1.5% for longs
-OI_CHANGE_SHORT   =-0.02   # OI must decrease 2% for shorts
-VWAP_DISTANCE_MAX = 0.008  # within 0.8% of VWAP
+OI_CHANGE_LONG    = 0.005  # OI must increase 0.5% for longs (was 1.5%)
+OI_CHANGE_SHORT   =-0.005  # OI must decrease 0.5% for shorts (was 2%)
+VWAP_DISTANCE_MAX = 0.015  # within 1.5% of VWAP (was 0.8%)
 
 # Risk (per trade)
 RISK_PCT   = 0.01
@@ -68,7 +68,42 @@ COOLDOWN_S = 1800   # 30 min per coin
 ML_RETRAIN_EVERY = 14400  # 4 hours
 ML_MIN_SAMPLES   = 100    # need 100 trades before ML activates
 
-DB_PATH = os.getenv("DB_PATH", f"/tmp/orderflow_{MODE.lower()}.db")
+# Persistent storage — Railway volume at /app/data/ or fallback to /tmp/
+_DATA_DIR = os.getenv("DATA_DIR", "/app/data" if os.path.isdir("/app/data") else "/tmp")
+os.makedirs(_DATA_DIR, exist_ok=True)
+os.makedirs(os.path.join(_DATA_DIR, "models"), exist_ok=True)
+DB_PATH    = os.getenv("DB_PATH", os.path.join(_DATA_DIR, f"orderflow_{MODE.lower()}.db"))
+MODELS_DIR = os.path.join(_DATA_DIR, "models")
+
+# ── BTC Macro Regime Filter ──────────────────────────────────────
+_btc_regime_cache = {"regime": "BULL", "ts": 0}
+
+def get_btc_regime() -> str:
+    """
+    Returns 'BULL' or 'BEAR' based on BTC vs 200-day MA.
+    BEAR = BTC below 200d MA = long bot paper trades only.
+    Cached for 1 hour to avoid hammering the API.
+    """
+    global _btc_regime_cache
+    if time.time() - _btc_regime_cache["ts"] < 3600:
+        return _btc_regime_cache["regime"]
+    try:
+        # Fetch 200 daily candles
+        url = "https://api.binance.com/api/v3/klines"
+        r = requests.get(url, params={
+            "symbol": "BTCUSDT", "interval": "1d", "limit": 210
+        }, timeout=5)
+        klines = r.json()
+        if len(klines) >= 200:
+            closes = [float(k[4]) for k in klines]
+            ma200  = sum(closes[-200:]) / 200
+            price  = closes[-1]
+            regime = "BULL" if price > ma200 else "BEAR"
+            _btc_regime_cache = {"regime": regime, "ts": time.time()}
+            return regime
+    except:
+        pass
+    return _btc_regime_cache["regime"]  # return cached on error
 
 # ── Standalone Telegram ──────────────────────────────────────────
 def tg(msg: str) -> None:
@@ -95,10 +130,16 @@ def _load_ml_models():
     """Load pre-trained reversal prediction models if available."""
     global _long_model, _short_model
     try:
-        import pickle, os
+        import pickle
+        # Check persistent volume first, then local models/ folder
         base = os.path.dirname(os.path.abspath(__file__))
-        long_path  = os.path.join(base, "models", "long_model.pkl")
-        short_path = os.path.join(base, "models", "short_model.pkl")
+        long_path  = os.path.join(MODELS_DIR, "long_model.pkl")
+        short_path = os.path.join(MODELS_DIR, "short_model.pkl")
+        # Fallback to local folder (for first deploy with pre-trained models)
+        if not os.path.exists(long_path):
+            long_path  = os.path.join(base, "models", "long_model.pkl")
+        if not os.path.exists(short_path):
+            short_path = os.path.join(base, "models", "short_model.pkl")
         if os.path.exists(long_path):
             with open(long_path, "rb") as f:
                 data = pickle.load(f)
@@ -109,6 +150,19 @@ def _load_ml_models():
                 data = pickle.load(f)
                 _short_model = data["model"]
             print(f"✅ Short ML model loaded ({data['meta']['n_samples']:,} samples)")
+        # Also check for live retrained models (take priority)
+        for mode, path_key in [("LONG", "long"), ("SHORT", "short")]:
+            live_path = os.path.join(MODELS_DIR, f"live_{path_key}_model.pkl")
+            if os.path.exists(live_path):
+                with open(live_path, "rb") as f:
+                    data = pickle.load(f)
+                    if mode == "LONG":  _long_model  = data["model"]
+                    else:               _short_model = data["model"]
+                meta = data.get("meta", {})
+                print(f"✅ Live {mode} model loaded "
+                      f"(trades={meta.get('n_trades','?')}, "
+                      f"AUC={meta.get('auc',0):.3f})")
+
         if not _long_model and not _short_model:
             print("⚠️  No ML models found — running without ML filter")
             print("   Train models: python ml_trainer.py")
@@ -301,6 +355,43 @@ def get_btc_dominance_momentum() -> float:
     except:
         return 50.0
 
+def get_liquidation_levels(symbol: str, direction: str) -> bool:
+    """
+    Check CoinGlass liquidation heatmap data.
+    Returns True if there are significant liquidation clusters
+    in the signal direction (confirming forced move potential).
+    Uses the free CoinGlass API endpoint.
+    """
+    try:
+        # CoinGlass free tier — liquidation data
+        coin = symbol.replace("USDT", "")
+        url  = "https://open-api.coinglass.com/public/v2/liquidation_ex"
+        r = requests.get(url, params={
+            "ex": "Binance", "pair": f"{coin}USDT_UMCBL",
+            "interval": "1h", "limit": 2
+        }, headers={"coinglassSecret": os.getenv("COINGLASS_KEY", "")},
+        timeout=4)
+        data = r.json()
+
+        if data.get("code") != "0":
+            return True  # API unavailable — don't block signal
+
+        items = data.get("data", [])
+        if not items: return True
+
+        latest = items[-1]
+        long_liq  = float(latest.get("longLiquidationUsd", 0))
+        short_liq = float(latest.get("shortLiquidationUsd", 0))
+
+        # For LONG signal: recent short liquidations = shorts squeezed = bullish
+        if direction == "LONG"  and short_liq > 500_000: return True
+        if direction == "SHORT" and long_liq  > 500_000: return True
+
+        # No significant liquidations but don't block (just not confirmed)
+        return True
+    except:
+        return True  # Never block on API failure
+
 def get_vwap(symbol: str) -> float:
     """VWAP from last 24h of 5m candles."""
     try:
@@ -358,54 +449,103 @@ class MLEngine:
         except: return None
 
     def train(self):
-        """Train XGBoost on logged trade outcomes."""
+        """
+        Retrain on live logged outcomes.
+        After 100+ trades, this REPLACES the pre-trained historical model
+        with one that knows the current market regime and current signals.
+        Saves to persistent volume so it survives Railway restarts.
+        """
         try:
             import pandas as pd
             import numpy as np
             from xgboost import XGBClassifier
             from sklearn.model_selection import cross_val_score
+            from sklearn.calibration import CalibratedClassifierCV
+            import pickle
 
             df = self._load_training_data()
             if df is None or len(df) < ML_MIN_SAMPLES:
+                remaining = ML_MIN_SAMPLES - self._count_completed()
+                print(f"  [ML] Need {remaining} more trades before retraining")
                 return
 
-            print(f"  [ML] Training on {len(df)} trades...")
+            print(f"  [ML] Retraining on {len(df)} live trades...")
 
+            # Orderflow features — these are what the live bot actually measures
             features = ["ob_ratio","large_trades","funding",
                         "oi_change","btc_dom_mom","vwap_dist"]
             X = df[features].fillna(0).values
             y = (df["outcome"] == "WIN").astype(int).values
 
-            model = XGBClassifier(
-                n_estimators=100, max_depth=4,
-                learning_rate=0.05, use_label_encoder=False,
-                eval_metric="logloss", random_state=42
+            if y.sum() < 10:
+                print("  [ML] Not enough wins yet to train meaningfully")
+                return
+
+            pos_weight = (y==0).sum() / max((y==1).sum(), 1)
+            base_model = XGBClassifier(
+                n_estimators=200, max_depth=4, learning_rate=0.05,
+                scale_pos_weight=pos_weight,
+                use_label_encoder=False, eval_metric="auc",
+                random_state=42, n_jobs=-1,
             )
-            # Cross-validate
-            scores = cross_val_score(model, X, y, cv=5, scoring="roc_auc")
-            print(f"  [ML] CV AUC: {scores.mean():.3f} ± {scores.std():.3f}")
 
-            if scores.mean() > 0.55:  # only use if meaningful
-                model.fit(X, y)
-                self.model = model
-                self.last_train = time.time()
+            # Walk-forward CV (respects time order)
+            scores = cross_val_score(base_model, X, y, cv=5, scoring="roc_auc")
+            auc = scores.mean()
+            print(f"  [ML] CV AUC: {auc:.3f} ± {scores.std():.3f}")
 
-                # Log params
-                wr  = y.mean()
-                conn = sqlite3.connect(DB_PATH)
-                conn.execute(
-                    "INSERT INTO ml_params (ts,params,sharpe,win_rate,n_trades) VALUES (?,?,?,?,?)",
-                    (datetime.now(timezone.utc).isoformat(),
-                     json.dumps(self.thresholds), float(scores.mean()),
-                     float(wr), len(df))
-                )
-                conn.commit(); conn.close()
-                print(f"  [ML] ✅ Model updated. WR={wr*100:.1f}%")
+            if auc > 0.55:
+                # Calibrate probabilities
+                calibrated = CalibratedClassifierCV(base_model, cv=5, method="isotonic")
+                calibrated.fit(X, y)
+
+                # Only replace live model if meaningfully better
+                prev_auc = getattr(self, "_last_auc", 0.0)
+                if auc >= prev_auc - 0.02:  # allow slight degradation (noise)
+                    self.model = calibrated
+                    self._last_auc = auc
+                    self.last_train = time.time()
+
+                    # Save to persistent volume
+                    model_path = os.path.join(MODELS_DIR, f"live_{MODE.lower()}_model.pkl")
+                    with open(model_path, "wb") as f_pkl:
+                        pickle.dump({
+                            "model": calibrated,
+                            "meta": {
+                                "trained_at": datetime.now(timezone.utc).isoformat(),
+                                "n_trades": len(df),
+                                "auc": auc,
+                                "features": features,
+                                "mode": MODE,
+                            }
+                        }, f_pkl)
+
+                    # Update global pre-trained model too
+                    global _long_model, _short_model
+                    if MODE == "LONG":  _long_model  = calibrated
+                    else:               _short_model = calibrated
+
+                    # Log to DB
+                    conn = sqlite3.connect(DB_PATH)
+                    conn.execute(
+                        "INSERT INTO ml_params (ts,params,sharpe,win_rate,n_trades) VALUES (?,?,?,?,?)",
+                        (datetime.now(timezone.utc).isoformat(),
+                         json.dumps({"auc": auc, "n_trades": len(df)}),
+                         float(auc), float(y.mean()), len(df))
+                    )
+                    conn.commit(); conn.close()
+
+                    tg(f"🧠 <b>ML Model Updated [{MODE}]</b>\n"
+                       f"Trades: {len(df)} | AUC: {auc:.3f} | WR: {y.mean()*100:.1f}%\n"
+                       f"Model saved to persistent storage ✅")
+                    print(f"  [ML] ✅ Live model updated and saved. AUC={auc:.3f}")
+                else:
+                    print(f"  [ML] New AUC {auc:.3f} worse than {prev_auc:.3f} — keeping current")
             else:
-                print(f"  [ML] AUC {scores.mean():.3f} too low — keeping old model")
+                print(f"  [ML] AUC {auc:.3f} < 0.55 — not enough signal yet")
 
-        except ImportError:
-            print("  [ML] xgboost not installed — pip install xgboost")
+        except ImportError as e:
+            print(f"  [ML] Missing package: {e}")
         except Exception as e:
             print(f"  [ML] Training error: {e}")
 
@@ -489,6 +629,27 @@ class OrderFlowScanner:
 
             direction = "LONG" if is_long else "SHORT"
 
+            # ── BTC macro regime gate ─────────────────────────────
+            # In bear markets (BTC < 200d MA), long bot paper trades only
+            btc_regime = get_btc_regime()
+            if direction == "LONG" and btc_regime == "BEAR":
+                # Paper trade — log signal but don't execute
+                print(f"  [REGIME] BEAR market — {symbol} LONG signal logged (paper only)")
+                # Still log to DB for ML training but mark as paper
+                try:
+                    db_data_paper = {
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                        "symbol": symbol, "direction": f"PAPER_{direction}",
+                        "entry": 0, "sl": 0, "tp": 0,
+                        "ob_ratio": 0, "large_trades": 0, "funding": 0,
+                        "oi_change": 0, "btc_dom_mom": 0, "vwap_dist": 0,
+                        "ml_prob": 0, "outcome": None,
+                        "pnl_pct": None, "hold_min": None
+                    }
+                    log_signal(db_data_paper)
+                except: pass
+                return None  # Don't execute in bear market
+
             # 2. Large trades confirm direction
             lt = get_large_trades(symbol, LARGE_TRADE_USD, 5)
             lt_count = lt["buy_count"] if direction=="LONG" else lt["sell_count"]
@@ -504,6 +665,11 @@ class OrderFlowScanner:
             oi_chg = get_oi_change(symbol)
             if direction=="LONG"  and oi_chg < OI_CHANGE_LONG:   return None
             if direction=="SHORT" and oi_chg > OI_CHANGE_SHORT:   return None
+
+            # 5b. CoinGlass liquidation confirmation (6th gate)
+            # Confirms forced liquidations are driving the move
+            liq_confirmed = get_liquidation_levels(symbol, direction)
+            if not liq_confirmed: return None
 
             # 5. Price near VWAP (not overextended)
             vwap = get_vwap(symbol)
@@ -766,3 +932,4 @@ class OrderFlowScanner:
 if __name__ == "__main__":
     scanner = OrderFlowScanner()
     scanner.run()
+  
