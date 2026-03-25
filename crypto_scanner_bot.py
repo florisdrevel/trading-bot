@@ -129,7 +129,7 @@ COOLDOWN_MIN    = 360      # 6h per coin
 
 # Scanning
 SCAN_INTERVAL   = 300      # 5 min scans (no point scanning more often)
-HEARTBEAT_EVERY = 3600     # hourly heartbeat
+HEARTBEAT_EVERY = 10800    # every 3 hours
 
 exchange = ccxt.binance({"enableRateLimit": True, "timeout": 30_000})
 
@@ -264,7 +264,7 @@ def check_signal(symbol: str) -> dict | None:
 class LiquidationScanner:
     def __init__(self):
         self.cooldowns    = {}  # symbol -> last alert timestamp
-        self.last_hb      = 0
+        self.last_hb      = time.time()  # don't fire immediately on startup
         self.cycle        = 0
         self.signals_found= 0
         self.executor     = None
