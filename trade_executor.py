@@ -1,29 +1,19 @@
 """
 ╔══════════════════════════════════════════════════════════════════════════╗
-║     BITGET FUTURES EXECUTION ENGINE  v1.0                            ║
+║     BITGET FUTURES EXECUTION ENGINE  v1.1                            ║
 ║     Autonomous trade execution · Full position lifecycle mgmt        ║
 ║     Entry · SL · TP1/TP2/TP3 · Break-even · Telegram updates        ║
 ╚══════════════════════════════════════════════════════════════════════════╝
 
-Plugs directly into crypto_scanner_bot.py.
-Receives signals, executes trades on Bitget, manages the full
-position lifecycle, and sends Telegram updates at every state change.
-
-SETUP:
-  Add to Railway environment variables:
-    BITGET_API_KEY      = your_api_key
-    BITGET_SECRET_KEY   = your_secret_key
-    BITGET_PASSPHRASE   = your_passphrase
-    TELEGRAM_TOKEN      = your_bot_token
-    TELEGRAM_CHAT_ID    = your_chat_id
-
-SAFETY:
-  - Never enables withdrawals
-  - Max 5 open positions at a time
-  - Always places SL immediately after entry fills
-  - Crash recovery: finds open positions on restart
-  - Daily loss circuit breaker
-  - Full retry logic on network errors
+v1.1 changes:
+ - on_signal(): 3-layer Bitget position check before any trade
+     Block 1: max position count
+     Block 2: same symbol already open in any direction
+     Block 3: account already has opposite direction — no simultaneous long+short
+ - _open_trade(): removed 2-min pullback wait loop
+     Replaced with limit order 0.1% inside price + 30s fill timeout
+     If not filled in 30s → cancel and skip (signal expired cleanly)
+ - Fail-closed: if Bitget position check throws, block the trade
 """
 
 import os, time, hmac, hashlib, base64, json, threading, requests
@@ -192,7 +182,6 @@ class BitgetClient:
         raise Exception("Max retries exceeded")
 
     def get_funding_rate(self, symbol: str) -> float:
-        """Get current funding rate for symbol. Returns 8h rate as decimal."""
         try:
             sym = _bg_symbol(symbol)
             data = self._request("GET", "/api/v2/mix/market/current-fund-rate",
@@ -205,22 +194,17 @@ class BitgetClient:
 
     def get_balance(self) -> float:
         try:
-            bal = self.exchange.fetch_balance({"type": "swap"})
-            return float(bal.get("USDT", {}).get("free", 0) or 0)
+            data = self._request("GET", "/api/v2/mix/account/accounts",
+                                 params={"productType": PRODUCT_TYPE})
+            if isinstance(data, list):
+                for acct in data:
+                    if acct.get("marginCoin", "").upper() == "USDT":
+                        return float(acct.get("available", 0) or 0)
         except Exception:
-            try:
-                data = self._request("GET", "/api/v2/mix/account/accounts",
-                                     params={"productType": PRODUCT_TYPE})
-                if isinstance(data, list):
-                    for acct in data:
-                        if acct.get("marginCoin", "").upper() == "USDT":
-                            return float(acct.get("available", 0) or 0)
-            except Exception:
-                pass
+            pass
         return 0.0
 
     def get_total_equity(self) -> float:
-        # Use /api/v2/mix/account/accounts (plural) — returns all margin coins
         data = self._request("GET", "/api/v2/mix/account/accounts",
                              params={"productType": PRODUCT_TYPE})
         if isinstance(data, list):
@@ -312,11 +296,20 @@ class BitgetClient:
             body["clientOid"] = client_oid
         return self._request("POST", "/api/v2/mix/order/place-order", body=body)
 
+    def cancel_order(self, symbol: str, order_id: str) -> bool:
+        try:
+            self._request("POST", "/api/v2/mix/order/cancel-order",
+                          body={"symbol": _bg_symbol(symbol),
+                                "productType": PRODUCT_TYPE,
+                                "orderId": order_id})
+            return True
+        except Exception as e:
+            print(f"  cancel_order error: {e}")
+            return False
+
     def place_sl_order(self, symbol: str, size: float, trigger_price: float,
                        hold_side: str, client_oid: str = None) -> dict:
-        """SL using native Bitget TPSL — holdSide must be 'buy' or 'sell' for one-way mode."""
         hs = "buy" if hold_side == "long" else "sell"
-        # Get price precision
         try:
             sym_info    = self.get_symbol_info(symbol)
             price_place = int(sym_info.get("pricePlace", 4))
@@ -336,12 +329,6 @@ class BitgetClient:
 
     def place_tp_order(self, symbol: str, size: float, trigger_price: float,
                        hold_side: str, client_oid: str = None) -> dict:
-        """
-        Partial TP using a reduce-only limit order.
-        TPSL orders on one-way mode close the FULL position regardless of size.
-        A reduce-only limit order closes exactly the specified size.
-        """
-        # Close side is opposite to hold side
         close_side = "sell" if hold_side == "long" else "buy"
         try:
             sym_info    = self.get_symbol_info(symbol)
@@ -440,7 +427,8 @@ class ActiveTrade:
 
     @property
     def size_remaining(self) -> float:
-        closed = (self.size_tp1 if self.tp1_hit else 0) +                  (self.size_tp2 if self.tp2_hit else 0)
+        closed = (self.size_tp1 if self.tp1_hit else 0) + \
+                 (self.size_tp2 if self.tp2_hit else 0)
         return max(round(self.size_total - closed, 6), 0)
 
 
@@ -461,19 +449,19 @@ class DailyTracker:
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         with self._lock:
             if today != self.day:
-                self.day = today
+                self.day          = today
                 self.start_equity = equity
-                self.pnl_usd = 0.0
+                self.pnl_usd      = 0.0
                 self.trades_today = 0
-                self.wins = 0
-                self.losses = 0
+                self.wins         = 0
+                self.losses       = 0
 
     def record(self, pnl: float):
         with self._lock:
             self.pnl_usd      += pnl
             self.trades_today += 1
             if pnl >= 0: self.wins   += 1
-            else:         self.losses += 1
+            else:        self.losses += 1
 
     def is_halted(self) -> tuple:
         with self._lock:
@@ -489,16 +477,14 @@ class DailyTracker:
 # ══════════════════════════════════════════════════════════════════════
 class TradeExecutor:
     def __init__(self):
-        self.client        = BitgetClient()
-        self.tracker       = DailyTracker()
+        self.client          = BitgetClient()
+        self.tracker         = DailyTracker()
         self.active_trades: dict = {}   # symbol -> ActiveTrade
-        self._lock         = threading.Lock()
+        self._lock           = threading.Lock()
         self._monitor_thread = None
-        self._running      = False
-        # Sync with actual Bitget positions on startup
+        self._running        = False
         self._sync_from_bitget()
-        # Start monitor
-        self._running = True
+        self._running        = True
         self._monitor_thread = threading.Thread(
             target=self._monitor_loop, daemon=True, name="PositionMonitor")
         self._monitor_thread.start()
@@ -518,27 +504,23 @@ class TradeExecutor:
                 size      = float(p.get("total", 0))
                 entry     = float(p.get("averageOpenPrice") or p.get("openPriceAvg") or 0)
                 if size > 0 and sym_norm not in self.active_trades:
-                    # Try to read existing TP/SL orders from Bitget
                     rec_sl, rec_tp1, rec_tp2 = 0.0, 0.0, 0.0
                     try:
                         orders = self.client._request("GET",
                             "/api/v2/mix/order/orders-plan-pending",
-                            params={"symbol": p.get("symbol",""),
+                            params={"symbol": p.get("symbol", ""),
                                     "productType": PRODUCT_TYPE})
                         if isinstance(orders, list):
                             for o in orders:
-                                ptype = o.get("planType","")
+                                ptype  = o.get("planType", "")
                                 tprice = float(o.get("triggerPrice", 0) or 0)
                                 if ptype == "loss_plan" and tprice > 0:
                                     rec_sl = tprice
                                 elif ptype == "profit_plan" and tprice > 0:
-                                    if rec_tp1 == 0:
-                                        rec_tp1 = tprice
-                                    else:
-                                        rec_tp2 = tprice
+                                    if rec_tp1 == 0: rec_tp1 = tprice
+                                    else:            rec_tp2 = tprice
                     except Exception:
                         pass
-                    # Estimate TP2 from ATR if not found (1.5x SL distance from entry)
                     if rec_tp1 == 0 and rec_sl > 0 and entry > 0:
                         sl_dist = abs(entry - rec_sl)
                         if direction == "LONG":
@@ -549,8 +531,7 @@ class TradeExecutor:
                             rec_tp2 = round(entry - sl_dist * (TP2_MULT / SL_MULT), 8)
                     trade = ActiveTrade(
                         symbol=sym_norm, direction=direction, entry_price=entry,
-                        size_total=size, sl=rec_sl, tp1=rec_tp1, tp2=rec_tp2,
-                        tp3=0.0,
+                        size_total=size, sl=rec_sl, tp1=rec_tp1, tp2=rec_tp2, tp3=0.0,
                         leverage=int(p.get("leverage", 10)), risk_usd=0.0,
                         score=0.0, session="RECOVERED", confidence="recovered",
                         entry_equity=self.client.get_total_equity(),
@@ -566,22 +547,48 @@ class TradeExecutor:
             print(f"  [SYNC] Startup sync error: {e}")
 
     def on_signal(self, sig) -> bool:
-        # Hard check: query Bitget directly for actual open position count
+        # ── Hard gate: query Bitget directly — definitive source of truth ──
+        # Both bots share one account. We check ALL open positions before
+        # allowing any new trade. Fails closed: if check throws, block.
         try:
             actual_positions = self.client.get_positions()
-            actual_count = len(actual_positions)
+            actual_count     = len(actual_positions)
+
+            # Block 1: max position count
             if actual_count >= MAX_OPEN_POSITIONS:
                 print(f"  [EX] Skipping {sig.symbol} — Bitget shows {actual_count} positions open")
                 return False
-        except Exception as _pc:
-            print(f"  [EX] Position count check failed: {_pc}")
+
+            # Block 2: same symbol already open in ANY direction
+            sig_sym = _bg_symbol(sig.symbol)
+            for p in actual_positions:
+                p_sym = p.get("symbol", "").upper()
+                if p_sym == sig_sym:
+                    p_side = p.get("holdSide", "")
+                    print(f"  [EX] Skipping {sig.symbol} — {p_side} position already open on Bitget")
+                    return False
+
+            # Block 3: no simultaneous LONG + SHORT anywhere on the account
+            # If any position exists in the opposite direction, block this signal.
+            open_sides = {p.get("holdSide", "").lower() for p in actual_positions}
+            sig_side   = "long" if sig.direction == "LONG" else "short"
+            opposite   = "short" if sig_side == "long" else "long"
+            if opposite in open_sides:
+                print(f"  [EX] Skipping {sig.symbol} {sig.direction} — "
+                      f"account already has {opposite.upper()} position(s). "
+                      f"No simultaneous LONG+SHORT allowed.")
+                return False
+
+        except Exception as e:
+            print(f"  [EX] Bitget position check failed: {e} — blocking trade as precaution")
+            return False  # fail closed
 
         with self._lock:
             if len(self.active_trades) >= MAX_OPEN_POSITIONS:
                 print(f"  [EX] Skipping {sig.symbol} — max {MAX_OPEN_POSITIONS} positions")
                 return False
             if any(t.symbol == sig.symbol for t in self.active_trades.values()):
-                print(f"  [EX] Skipping {sig.symbol} — already have position")
+                print(f"  [EX] Skipping {sig.symbol} — already have position (local cache)")
                 return False
             equity = self._get_equity()
             self.tracker.reset_if_new_day(equity)
@@ -606,8 +613,8 @@ class TradeExecutor:
         print(f"  [EX] _open_trade called: {symbol} {direction}")
         try:
             # Sizing
-            balance  = self.client.get_total_equity()
-            avail    = self.client.get_balance()
+            balance = self.client.get_total_equity()
+            avail   = self.client.get_balance()
             if balance < 5:
                 tg(f"⚠️ Insufficient equity: ${balance:.2f}")
                 return False
@@ -617,102 +624,91 @@ class TradeExecutor:
 
             score     = getattr(sig, "score", 5.5)
             regime    = getattr(sig, "regime", "RANGING")
-            conv_risk = 0.01
-            if regime == "VOLATILE":
-                conv_risk = 0.005
+            conv_risk = 0.005 if regime == "VOLATILE" else 0.01
             risk_usd  = balance * conv_risk
 
-            sl_dist   = abs(entry - sl) / entry
+            sl_dist = abs(entry - sl) / entry
             if sl_dist <= 0:
                 return False
 
             max_margin   = balance * 0.03
             atr_pct      = (sig.atr / entry * 100) if sig.entry > 0 else 2.0
-            leverage     = _calc_leverage(score, atr_pct)
-            leverage     = min(leverage, MAX_LEVERAGE)
+            leverage     = min(_calc_leverage(score, atr_pct), MAX_LEVERAGE)
             max_notional = max_margin * leverage
             notional     = min(risk_usd / sl_dist, max_notional)
             notional     = max(notional, 5.5)
 
-            sym_info       = self.client.get_symbol_info(symbol)
-            price_place    = int(sym_info.get("pricePlace", 4))
-            vol_place      = int(sym_info.get("volumePlace", 0))
-            min_size       = float(sym_info.get("minTradeNum", 0.001))
-            qty            = max(round(notional / entry, vol_place), min_size)
+            sym_info  = self.client.get_symbol_info(symbol)
+            vol_place = int(sym_info.get("volumePlace", 0))
+            min_size  = float(sym_info.get("minTradeNum", 0.001))
+            qty       = max(round(notional / entry, vol_place), min_size)
 
             print(f"  [EX] {direction} {symbol} qty={qty} notional=${qty*entry:.2f} lev={leverage}x")
 
-            # ── Funding rate check ──────────────────────────────────
-            # Skip or reduce size if funding is too expensive
-            funding_rate = self.client.get_funding_rate(symbol)
-            funding_cost_24h = abs(funding_rate) * 3  # 3 payments per 24h
-            if funding_cost_24h > 0.003:  # >0.3% daily funding cost
-                # Reduce risk by 50% if funding is expensive
+            # Funding rate check
+            funding_rate     = self.client.get_funding_rate(symbol)
+            funding_cost_24h = abs(funding_rate) * 3
+            if funding_cost_24h > 0.005:
+                print(f"  [EX] {symbol} skipped — funding {funding_rate*100:.3f}% too high")
+                return False
+            if funding_cost_24h > 0.003:
                 risk_usd *= 0.5
-                notional  = min(risk_usd / sl_dist, max_notional)
-                notional  = max(notional, 5.5)
+                notional  = max(min(risk_usd / sl_dist, max_notional), 5.5)
                 qty       = max(round(notional / entry, vol_place), min_size)
                 print(f"  [EX] High funding ({funding_rate*100:.3f}%) — size halved")
-            elif funding_cost_24h > 0.005:  # >0.5% daily — skip entirely
-                print(f"  [EX] {symbol} skipped — funding rate {funding_rate*100:.3f}% too high")
-                return False
 
-            # Step 1: Set leverage
+            # Step 1: Set leverage and margin mode
             hold_side = "long" if direction == "LONG" else "short"
             self.client.set_margin_mode(symbol)
             self.client.set_leverage(symbol, leverage, hold_side)
             time.sleep(0.3)
 
-            # Step 2: Pullback entry — wait up to 2 min for 0.2% better price
-            # Entering on breakout candles = chasing. Small wait = better avg fill.
-            _target = entry * (0.998 if direction == "LONG" else 1.002)
-            for _w in range(2):
-                _cur = self.client.get_price(symbol)
-                if direction == "LONG"  and _cur <= _target: break
-                if direction == "SHORT" and _cur >= _target: break
-                time.sleep(60)
+            # Step 2: Limit entry — 0.1% inside current price, 30s timeout
+            # Orderflow signals are momentum-based: fill quickly or the move has passed.
             entry_side = "buy" if direction == "LONG" else "sell"
             oid        = _client_oid("entry")
-            order      = self.client.place_market_order(
-                symbol, entry_side, qty, client_oid=oid)
+            limit_px   = entry * (0.999 if direction == "LONG" else 1.001)
+            order      = self.client.place_limit_order(
+                symbol, entry_side, qty, limit_px, client_oid=oid)
             order_id   = order.get("orderId", "") if order else ""
-            time.sleep(1.0)
-            actual_price = self._get_fill_price(symbol, order_id) or entry
-            print(f"  [EX] Market entry filled at {actual_price}")
+            print(f"  [EX] Limit entry placed @ {limit_px:.4f}, waiting 30s for fill...")
+            time.sleep(30)
 
-            # Read actual leverage from Bitget account settings (more reliable than position)
+            # Check if filled
+            pos_check = self.client.get_position(symbol)
+            filled_qty = float(pos_check.get("total", 0)) if pos_check else 0
+            if filled_qty < qty * 0.5:
+                # Not filled — cancel and skip cleanly
+                if order_id:
+                    self.client.cancel_order(symbol, order_id)
+                print(f"  [EX] Limit entry not filled in 30s — signal expired, skipping")
+                return False
+
+            actual_price = self._get_fill_price(symbol, order_id) or limit_px
+            print(f"  [EX] Limit entry filled at {actual_price}")
+
+            # Read actual leverage from position
             try:
-                lev_data = self.client._request(
-                    "GET", "/api/v2/mix/account/account",
-                    params={"symbol": _bg_symbol(symbol),
-                            "productType": PRODUCT_TYPE,
-                            "marginCoin": MARGIN_COIN})
-                bitget_lev = int(lev_data.get("crossedMaxAvailableMargin") and
-                                  lev_data.get("leverage") or
-                                  lev_data.get("fixedLongLeverage") or
-                                  lev_data.get("fixedShortLeverage") or leverage)
-                # Simpler: just read from position after small delay
                 time.sleep(0.5)
                 pos_info = self.client.get_position(symbol)
                 if pos_info:
                     raw_lev = (pos_info.get("leverage") or
-                               pos_info.get("info", {}).get("leverage") or
-                               str(leverage))
+                               pos_info.get("info", {}).get("leverage") or str(leverage))
                     pos_lev = int(float(str(raw_lev)))
                     if pos_lev > 0 and pos_lev != leverage:
-                        print(f"  [EX] Leverage: requested {leverage}x, "
-                              f"Bitget opened at {pos_lev}x")
+                        print(f"  [EX] Leverage: requested {leverage}x, Bitget opened at {pos_lev}x")
                         leverage = pos_lev
             except Exception as _lev_e:
                 print(f"  [EX] Leverage readback error: {_lev_e}")
 
-            # Step 3: SL — retry 3x, close if all fail
+            # Step 3: SL — retry 3x, close position if all attempts fail
             sl_order_id = ""
             sl_placed   = False
             for _attempt in range(3):
                 try:
-                    sl_oid    = _client_oid("sl")
-                    sl_order  = self.client.place_sl_order(symbol, qty, sl, hold_side, client_oid=sl_oid)
+                    sl_oid      = _client_oid("sl")
+                    sl_order    = self.client.place_sl_order(
+                        symbol, qty, sl, hold_side, client_oid=sl_oid)
                     sl_order_id = sl_order.get("orderId", "") if sl_order else ""
                     if sl_order_id:
                         sl_placed = True
@@ -729,39 +725,33 @@ class TradeExecutor:
                 tg(f"🚨 <b>TRADE CLOSED — SL could not be placed</b>\n{symbol} closed to protect capital.")
                 return False
 
-            # Step 4: Native Bitget Trailing Stop
-            # Activates when price hits TP1, then trails from peak
-            # Bitget manages the exit — no partial close polling needed
+            # Step 4: Native Bitget trailing stop — activates at TP1, trails from peak
             tp1_order_id = ""
             tp2_order_id = ""
             try:
-                sym_info_t   = self.client.get_symbol_info(symbol)
-                price_place_t= int(sym_info_t.get("pricePlace", 4))
-                vol_place_t  = int(sym_info_t.get("volumePlace", 2))
-                atr_pct_t    = (getattr(sig, "atr", 0) / actual_price * 100) if actual_price > 0 else 2.0
-                # callback_pct as percentage string e.g. "1.5" for 1.5%
-                callback_pct = round(max(1.0, min(3.0, atr_pct_t * 0.6)), 1)
-                # moving_plan uses "buy"/"sell" for holdSide (not "long"/"short")
+                sym_info_t    = self.client.get_symbol_info(symbol)
+                price_place_t = int(sym_info_t.get("pricePlace", 4))
+                vol_place_t   = int(sym_info_t.get("volumePlace", 2))
+                atr_pct_t     = (getattr(sig, "atr", 0) / actual_price * 100) if actual_price > 0 else 2.0
+                callback_pct  = round(max(1.0, min(3.0, atr_pct_t * 0.6)), 1)
                 trail_hold_side = "buy" if direction == "LONG" else "sell"
                 trail_body = {
-                    "symbol":        _bg_symbol(symbol),
-                    "productType":   PRODUCT_TYPE,
-                    "marginCoin":    MARGIN_COIN,
-                    "planType":      "moving_plan",
-                    "triggerPrice":  f"{tp1:.{price_place_t}f}",
-                    "triggerType":   "mark_price",
-                    "rangeRate":     str(int(callback_pct)),
-                    "holdSide":      trail_hold_side,
-                    "size":          f"{qty:.{vol_place_t}f}",
+                    "symbol":       _bg_symbol(symbol),
+                    "productType":  PRODUCT_TYPE,
+                    "marginCoin":   MARGIN_COIN,
+                    "planType":     "moving_plan",
+                    "triggerPrice": f"{tp1:.{price_place_t}f}",
+                    "triggerType":  "mark_price",
+                    "rangeRate":    str(int(callback_pct)),
+                    "holdSide":     trail_hold_side,
+                    "size":         f"{qty:.{vol_place_t}f}",
                 }
-                result = self.client._request("POST", "/api/v2/mix/order/place-tpsl-order",
-                                     body=trail_body)
+                result = self.client._request(
+                    "POST", "/api/v2/mix/order/place-tpsl-order", body=trail_body)
                 print(f"  [EX] Trailing stop response: {result}")
-                print(f"  [EX] ✅ Trailing stop: activates @ {_fp(tp1)}, "
-                      f"callback {callback_pct}%")
+                print(f"  [EX] ✅ Trailing stop: activates @ {_fp(tp1)}, callback {callback_pct}%")
             except Exception as _te:
                 print(f"  [EX] ⚠️ Trailing stop FAILED: {_te}")
-                print(f"  [EX] Trail body was: {trail_body}")
 
             # Record trade
             trade = ActiveTrade(
@@ -799,29 +789,25 @@ class TradeExecutor:
 
     def _check_position(self, trade: ActiveTrade):
         try:
-            pos = self.client.get_position(trade.symbol)
-
-            # Position gone — require 2 consecutive empty reads before closing
-            # Prevents false close from transient API hiccups
+            pos      = self.client.get_position(trade.symbol)
             pos_size = float(pos.get("total", 0)) if pos else 0
             try:
-                sym_info  = self.client.get_symbol_info(trade.symbol)
-                min_sz    = float(sym_info.get("minTradeNum", 0.001))
+                sym_info = self.client.get_symbol_info(trade.symbol)
+                min_sz   = float(sym_info.get("minTradeNum", 0.001))
             except Exception:
-                min_sz    = 0.001
+                min_sz = 0.001
 
             if pos is None or pos_size < min_sz:
-                # First empty read — wait and check again
                 trade._close_strikes = getattr(trade, "_close_strikes", 0) + 1
                 if trade._close_strikes >= 2:
                     self._handle_close(trade)
                 else:
-                    print(f"  [CHECK] {trade.symbol}: position appears gone (strike {trade._close_strikes}/2) — confirming...")
+                    print(f"  [CHECK] {trade.symbol}: position appears gone "
+                          f"(strike {trade._close_strikes}/2) — confirming...")
                 return
             else:
-                trade._close_strikes = 0  # reset on successful read
+                trade._close_strikes = 0
 
-            # Always get price from market endpoint — position markPrice unreliable
             current_price = self.client.get_price(trade.symbol)
             if current_price <= 0:
                 current_price = float(pos.get("markPrice") or
@@ -834,7 +820,7 @@ class TradeExecutor:
                 if tp1_crossed:
                     trade.tp1_hit = True
                     pnl_est = self._calc_partial_pnl(trade, current_price, trade.size_total)
-                    sign = "+" if pnl_est >= 0 else ""
+                    sign    = "+" if pnl_est >= 0 else ""
                     tg(f"✅ <b>TP1 CROSSED — {trade.symbol}</b>\n"
                        f"Price {_fp(current_price)} reached TP1 {_fp(trade.tp1)}\n"
                        f"🎯 Trailing stop now active — Bitget trailing from peak\n"
@@ -850,16 +836,15 @@ class TradeExecutor:
             print(f"  [CHECK] {trade.symbol}: {e}")
 
     def _move_sl(self, trade: ActiveTrade, new_sl_price: float, reason: str):
-        """Cancel existing SL and place new one at new_sl_price."""
         try:
             self.client.cancel_tpsl_orders(trade.symbol)
             time.sleep(0.3)
             remaining = self.client.get_position(trade.symbol)
-            rem_size  = float(remaining.get("contracts", trade.size_total) or trade.size_total) if remaining else trade.size_total
+            rem_size  = float(remaining.get("contracts", trade.size_total) or
+                              trade.size_total) if remaining else trade.size_total
             new_sl    = self.client.place_sl_order(
                 trade.symbol, rem_size, new_sl_price, trade.direction.lower(),
-                client_oid=_client_oid("sl_mv")
-            )
+                client_oid=_client_oid("sl_mv"))
             trade.sl_order_id = new_sl.get("orderId", "") if new_sl else ""
             trade.sl          = new_sl_price
             print(f"  [EX] SL moved to {new_sl_price} ({reason})")
@@ -868,13 +853,10 @@ class TradeExecutor:
             print(f"  [EX] SL move failed: {e}")
 
     def _handle_tp1(self, trade: ActiveTrade):
-        """TP1 hit: close 25% via market order, move SL to break-even."""
         print(f"  [EX] TP1 hit on {trade.symbol}")
-        trade.tp1_hit = True
-        current_price = self.client.get_price(trade.symbol)
-
-        # Actually close 25% on exchange via market order
-        close_side = "sell" if trade.direction == "LONG" else "buy"
+        trade.tp1_hit     = True
+        current_price     = self.client.get_price(trade.symbol)
+        close_side        = "sell" if trade.direction == "LONG" else "buy"
         try:
             sym_info  = self.client.get_symbol_info(trade.symbol)
             vol_place = int(sym_info.get("volumePlace", 2))
@@ -890,12 +872,9 @@ class TradeExecutor:
         except Exception as e:
             print(f"  [EX] TP1 close error: {e}")
 
-        partial_pnl = self._calc_partial_pnl(trade, current_price, trade.size_tp1)
+        partial_pnl         = self._calc_partial_pnl(trade, current_price, trade.size_tp1)
         trade.realised_pnl += partial_pnl
-
-        # Move SL to break-even
         self._move_sl(trade, trade.entry_price, "TP1 hit → break-even")
-
         sign = "+" if partial_pnl >= 0 else ""
         tg(f"✅ <b>TP1 HIT — {trade.symbol}</b>\n"
            f"Closed 25% @ {_fp(current_price)}\n"
@@ -904,13 +883,10 @@ class TradeExecutor:
            f"<i>{_now()}</i>")
 
     def _handle_tp2(self, trade: ActiveTrade, pos: dict):
-        """TP2 hit: close 35% via market order, activate trailing stop on runner."""
         print(f"  [EX] TP2 hit on {trade.symbol}")
-        trade.tp2_hit = True
-        current_price = self.client.get_price(trade.symbol)
-
-        # Actually close 35% on exchange via market order
-        close_side = "sell" if trade.direction == "LONG" else "buy"
+        trade.tp2_hit     = True
+        current_price     = self.client.get_price(trade.symbol)
+        close_side        = "sell" if trade.direction == "LONG" else "buy"
         try:
             sym_info  = self.client.get_symbol_info(trade.symbol)
             vol_place = int(sym_info.get("volumePlace", 2))
@@ -924,48 +900,34 @@ class TradeExecutor:
         except Exception as e:
             print(f"  [EX] TP2 close error: {e}")
 
-        partial_pnl   = self._calc_partial_pnl(trade, current_price, trade.size_tp2)
+        partial_pnl         = self._calc_partial_pnl(trade, current_price, trade.size_tp2)
         trade.realised_pnl += partial_pnl
-
-        # Cancel fixed SL and place native trailing stop
-        # Callback % scaled to volatility: high ATR → wider trail
         try:
-            atr_pct = abs(trade.tp1 - trade.entry_price) / trade.entry_price * 100 / TP1_MULT if TP1_MULT > 0 else 1.5
-            callback_pct = max(1.0, min(3.0, atr_pct * 0.8))  # 1–3% range
+            atr_pct      = abs(trade.tp1 - trade.entry_price) / trade.entry_price * 100 / TP1_MULT if TP1_MULT > 0 else 1.5
+            callback_pct = max(1.0, min(3.0, atr_pct * 0.8))
             self.client.cancel_tpsl_orders(trade.symbol)
             time.sleep(0.4)
             self._place_trailing_stop(trade, current_price, callback_pct=round(callback_pct, 1))
         except Exception as e:
             print(f"  [EX] Trailing stop failed ({e}) — falling back to fixed SL at TP1")
             self._move_sl(trade, trade.tp1, "TP2 fallback → SL to TP1")
-
         tg(self._fmt_tp2(trade, current_price, partial_pnl))
 
     def _place_trailing_stop(self, trade: ActiveTrade, current_price: float,
                               callback_pct: float = 1.5):
-        """
-        Place a native Bitget trailing stop using planType=moving_plan.
-        callback_pct: how far price must pull back from peak to trigger (e.g. 1.5 = 1.5%)
-        The stop follows price automatically on Bitget's servers — no polling needed.
-        """
-        sym      = _bg_symbol(trade.symbol)
+        sym       = _bg_symbol(trade.symbol)
         hold_side = "buy" if trade.direction == "LONG" else "sell"
-
-        # Get remaining position size
         try:
             pos      = self.client.get_position(trade.symbol)
             rem_size = float(pos.get("contracts") or pos.get("total") or trade.size_total)
         except Exception:
-            rem_size = trade.size_total * 0.4  # estimate runner size
-
-        # Format size
+            rem_size = trade.size_total * 0.4
         try:
             sym_info  = self.client.get_symbol_info(trade.symbol)
             vol_place = int(sym_info.get("volumePlace", 2))
             size_str  = f"{rem_size:.{vol_place}f}"
         except Exception:
             size_str  = str(round(rem_size, 2))
-
         body = {
             "symbol":        sym,
             "productType":   PRODUCT_TYPE,
@@ -973,19 +935,16 @@ class TradeExecutor:
             "planType":      "moving_plan",
             "triggerPrice":  _fmt_price(current_price),
             "triggerType":   "mark_price",
-            "callbackRatio": f"{callback_pct / 100:.4f}",  # 1.5% → "0.0150"
+            "callbackRatio": f"{callback_pct / 100:.4f}",
             "holdSide":      hold_side,
             "size":          size_str,
         }
         print(f"  [EX] Placing trailing stop: {callback_pct}% callback on {sym} size={size_str}")
-        result = self.client._request("POST",
-                                      "/api/v2/mix/order/place-tpsl-order",
-                                      body=body)
+        self.client._request("POST", "/api/v2/mix/order/place-tpsl-order", body=body)
         print(f"  [EX] Trailing stop placed ✅")
         tg(f"🎯 <b>Trailing stop active — {trade.symbol}</b>\n"
            f"Callback: <b>{callback_pct}%</b> from peak\n"
            f"Follows price automatically on Bitget")
-
 
     def _handle_close(self, trade: ActiveTrade):
         print(f"  [EX] Position closed: {trade.symbol}")
@@ -993,24 +952,21 @@ class TradeExecutor:
         total_pnl  = equity_now - trade.entry_equity
         self.tracker.record(total_pnl)
 
-        # Determine outcome for ML recording
         hold_hours = (time.time() - trade.open_time) / 3600
         risk_usd   = trade.risk_usd if trade.risk_usd > 0 else 1
         r_multiple = total_pnl / risk_usd if risk_usd else 0
-        if r_multiple > 2.0:     outcome = "WIN_TP3"
-        elif r_multiple > 0.5:   outcome = "WIN_TP2"
-        elif r_multiple > 0:     outcome = "WIN_TP1"
-        elif hold_hours >= 47:   outcome = "TIMEOUT"
-        else:                    outcome = "LOSS"
+        if r_multiple > 2.0:   outcome = "WIN_TP3"
+        elif r_multiple > 0.5: outcome = "WIN_TP2"
+        elif r_multiple > 0:   outcome = "WIN_TP1"
+        elif hold_hours >= 47: outcome = "TIMEOUT"
+        else:                  outcome = "LOSS"
 
-        # Record to ML data store
         try:
             from ml_data_store import update_outcome_by_symbol
             update_outcome_by_symbol(
                 trade.symbol, trade.direction,
                 outcome, r_multiple, hold_hours,
-                exit_price=equity_now  # proxy
-            )
+                exit_price=equity_now)
             print(f"  [ML] Outcome recorded: {trade.symbol} {outcome} {r_multiple:.2f}R")
         except Exception as _ml_e:
             print(f"  [ML] Outcome record error: {_ml_e}")
@@ -1046,7 +1002,6 @@ class TradeExecutor:
         return None
 
     def _calc_partial_pnl(self, trade: ActiveTrade, exit_price: float, qty: float) -> float:
-        """Estimate PnL for qty units of the position."""
         if trade.entry_price <= 0:
             return 0.0
         price_diff = exit_price - trade.entry_price
@@ -1055,10 +1010,10 @@ class TradeExecutor:
         return round(price_diff * qty, 4)
 
     def _fmt_open(self, t: ActiveTrade, balance: float, notional: float) -> str:
-        sl_pct  = abs(t.entry_price - t.sl) / t.entry_price * 100
-        tp2_pct = abs(t.tp2 - t.entry_price) / t.entry_price * 100
-        rr      = tp2_pct / sl_pct if sl_pct > 0 else 0
-        emoji   = "📈" if t.direction == "LONG" else "📉"
+        sl_pct       = abs(t.entry_price - t.sl) / t.entry_price * 100
+        tp2_pct      = abs(t.tp2 - t.entry_price) / t.entry_price * 100
+        rr           = tp2_pct / sl_pct if sl_pct > 0 else 0
+        emoji        = "📈" if t.direction == "LONG" else "📉"
         atr_pct_t    = abs(t.tp1 - t.entry_price) / t.entry_price * 100 if t.entry_price > 0 else 2.0
         callback_pct = round(max(1.0, min(3.0, atr_pct_t * 0.6)), 1)
         return (
