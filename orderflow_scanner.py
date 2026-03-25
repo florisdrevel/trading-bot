@@ -585,12 +585,29 @@ class OrderFlowScanner:
         print(f"  DB: {DB_PATH}")
         print(f"{'='*60}\n")
 
+        # Fetch wallet balance for startup message
+        balance_str = "unknown"
+        try:
+            if self.executor and hasattr(self.executor, 'client'):
+                acc = self.executor.client.get_account()
+                if acc:
+                    for asset in (acc if isinstance(acc, list) else []):
+                        if isinstance(asset, dict) and asset.get("marginCoin") == "USDT":
+                            bal = float(asset.get("available", 0))
+                            balance_str = f"${bal:.2f} USDT"
+                            break
+        except:
+            pass
+
+        emoji = "📈" if MODE == "LONG" else "📉"
         tg(
-            f"🤖 <b>OrderFlow {MODE} Bot LIVE</b>\n\n"
+            f"{emoji} <b>OrderFlow {MODE} Bot LIVE</b>\n\n"
+            f"💰 Wallet: <b>{balance_str}</b>\n\n"
             f"Edge: Orderbook imbalance + large trades + OI + funding\n"
             f"Coins: {len(COINS)} monitored continuously\n"
             f"ML: Activates after {ML_MIN_SAMPLES} logged trades\n"
-            f"SL: {SL_PCT*100:.1f}% | TP: {TP_PCT*100:.1f}% | Max hold: {MAX_HOLD_M}min"
+            f"SL: {SL_PCT*100:.1f}% | TP: {TP_PCT*100:.1f}% | Max hold: {MAX_HOLD_M}min\n"
+            f"Risk: {RISK_PCT*100:.0f}% per trade | Max positions: {MAX_POS}"
         )
 
         while True:
