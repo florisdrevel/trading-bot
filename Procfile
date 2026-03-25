@@ -1,1 +1,1 @@
-worker: python crypto_scanner_mr.py
+web: python crypto_scanner_mr.py
