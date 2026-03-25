@@ -131,44 +131,45 @@ def _load_ml_models():
     global _long_model, _short_model
     try:
         import pickle
-        base = os.path.dirname(os.path.abspath(__file__))
+        import os as _os
+        base = _os.path.dirname(_os.path.abspath(__file__))
 
         # Search all possible locations in priority order
         search_dirs = [
             MODELS_DIR,                           # /app/data/models (volume)
-            os.path.join(base, "models"),         # /app/models (repo)
+            _os.path.join(base, "models"),         # /app/models (repo)
             "/app/models",                        # Railway absolute path
             "/app/data/models",                   # Volume absolute path
-            os.path.join(os.getcwd(), "models"),  # Working directory
+            _os.path.join(os.getcwd(), "models"),  # Working directory
         ]
 
         def find_model(filename):
             for d in search_dirs:
-                p = os.path.join(d, filename)
-                if os.path.exists(p):
+                p = _os.path.join(d, filename)
+                if _os.path.exists(p):
                     print(f"  Found {filename} at: {p}")
                     return p
             print(f"  {filename} not found. Searched:")
             for d in search_dirs:
-                print(f"    {os.path.join(d, filename)}")
+                print(f"    {_os.path.join(d, filename)}")
             return None
 
         long_path  = find_model("long_model.pkl")
         short_path = find_model("short_model.pkl")
-        if os.path.exists(long_path):
+        if _os.path.exists(long_path):
             with open(long_path, "rb") as f:
                 data = pickle.load(f)
                 _long_model = data["model"]
             print(f"✅ Long ML model loaded ({data['meta']['n_samples']:,} samples)")
-        if os.path.exists(short_path):
+        if _os.path.exists(short_path):
             with open(short_path, "rb") as f:
                 data = pickle.load(f)
                 _short_model = data["model"]
             print(f"✅ Short ML model loaded ({data['meta']['n_samples']:,} samples)")
         # Also check for live retrained models (take priority)
         for mode, path_key in [("LONG", "long"), ("SHORT", "short")]:
-            live_path = os.path.join(MODELS_DIR, f"live_{path_key}_model.pkl")
-            if os.path.exists(live_path):
+            live_path = _os.path.join(MODELS_DIR, f"live_{path_key}_model.pkl")
+            if _os.path.exists(live_path):
                 with open(live_path, "rb") as f:
                     data = pickle.load(f)
                     if mode == "LONG":  _long_model  = data["model"]
@@ -183,8 +184,8 @@ def _load_ml_models():
             print("   Attempting to train from scratch on Railway...")
             try:
                 import subprocess, sys, os
-                trainer = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ml_trainer.py")
-                if os.path.exists(trainer):
+                trainer = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "ml_trainer.py")
+                if _os.path.exists(trainer):
                     print("   Starting ml_trainer.py in background (takes ~25min)...")
                     subprocess.Popen([sys.executable, trainer],
                                      env={**os.environ, "MODELS_DIR": MODELS_DIR})
