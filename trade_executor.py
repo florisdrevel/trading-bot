@@ -34,6 +34,26 @@ from dotenv import load_dotenv, find_dotenv
 
 load_dotenv(find_dotenv(), override=True)
 
+@dataclass
+class Signal:
+    """Trade signal passed to TradeExecutor.on_signal()"""
+    symbol:    str
+    direction: str      # "LONG" or "SHORT"
+    entry:     float
+    sl:        float
+    tp1:       float
+    tp2:       float
+    tp3:       float
+    atr:       float    = 0.0
+    score:     float    = 7.0
+    rr:        float    = 2.0
+    regime:    str      = "TRENDING"
+    reasons:   list     = None
+
+    def __post_init__(self):
+        if self.reasons is None:
+            self.reasons = []
+
 # ══════════════════════════════════════════════════════════════════════
 #  CONFIG
 # ══════════════════════════════════════════════════════════════════════
