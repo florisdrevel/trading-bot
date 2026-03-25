@@ -164,8 +164,22 @@ def _load_ml_models():
                       f"AUC={meta.get('auc',0):.3f})")
 
         if not _long_model and not _short_model:
-            print("⚠️  No ML models found — running without ML filter")
-            print("   Train models: python ml_trainer.py")
+            print("⚠️  No ML models found in volume or repo")
+            print("   Attempting to train from scratch on Railway...")
+            try:
+                import subprocess, sys, os
+                trainer = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ml_trainer.py")
+                if os.path.exists(trainer):
+                    print("   Starting ml_trainer.py in background (takes ~25min)...")
+                    subprocess.Popen([sys.executable, trainer],
+                                     env={**os.environ, "MODELS_DIR": MODELS_DIR})
+                    print("   Training started — bot runs without ML filter until complete")
+                    tg("🧠 <b>ML Training Started</b>\n"
+                       "No pre-trained models found.\n"
+                       "Training from scratch on Railway (~25min).\n"
+                       "Bot scanning without ML filter until complete.")
+            except Exception as e:
+                print(f"   Could not start trainer: {e}")
     except Exception as e:
         print(f"⚠️  ML load error: {e}")
 
@@ -932,4 +946,3 @@ class OrderFlowScanner:
 if __name__ == "__main__":
     scanner = OrderFlowScanner()
     scanner.run()
-  
