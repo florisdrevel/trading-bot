@@ -484,11 +484,15 @@ class Scanner:
                 return None
 
             # ML gate
+            # Threshold: 0.45 (was 0.55) — OHLCV model scores low on orderflow setups
+            # by design; once 100 live trades accumulate it retrains on real features.
+            # At 0.45 we're asking "is this not obviously bad" rather than "is this great".
             features = {"ob_ratio": ob, "large_trades": lt_n, "funding": funding,
                         "oi_change": oi, "btc_dom_mom": dom, "vwap_dist": vwap_dist}
             prob = ml_score(direction, features)
-            if prob < 0.55 and (_long_model or _short_model):
-                print(f"  [{symbol}] ❌ G6:ML prob {prob:.3f} < 0.55")
+            ml_threshold = 0.45
+            if prob < ml_threshold and (_long_model or _short_model):
+                print(f"  [{symbol}] ❌ G6:ML prob {prob:.3f} < {ml_threshold}")
                 return None
             print(f"  [{symbol}] ✅ G6:ML {prob:.3f} — ALL GATES PASSED 🔥")
 
