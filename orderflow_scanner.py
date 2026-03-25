@@ -32,6 +32,16 @@ import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# Auto-install pandas_ta at runtime (not available on PyPI for Python 3.11)
+try:
+    import pandas_ta as _pta_check
+except ImportError:
+    import subprocess as _sp
+    print("Installing pandas_ta...")
+    _sp.check_call([sys.executable, "-m", "pip", "install", "--quiet",
+        "https://github.com/twopirllc/pandas-ta/archive/refs/heads/development.tar.gz"])
+    print("pandas_ta installed ✅")
+
 # ══════════════════════════════════════════════════════════════════
 #  CONFIG
 # ══════════════════════════════════════════════════════════════════
@@ -67,6 +77,37 @@ ML_RETRAIN_EVERY = 14400  # 4 hours
 ML_MIN_SAMPLES   = 100    # need 100 trades before ML activates
 
 DB_PATH = os.getenv("DB_PATH", f"/tmp/orderflow_{MODE.lower()}.db")
+
+# ── Standalone Telegram ──────────────────────────────────────────
+def tg(msg: str) -> None:
+    token   = os.getenv("TELEGRAM_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        print(f"[TG] {msg[:120]}")
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": msg,
+                  "parse_mode": "HTML", "disable_web_page_preview": True},
+            timeout=10
+        )
+    except Exception as e:
+        print(f"[TG error] {e}")
+
+# ── Signal dataclass (fallback if trade_executor import fails) ───
+try:
+    from trade_executor import Signal
+except Exception:
+    from dataclasses import dataclass as _dc
+    @_dc
+    class Signal:
+        symbol: str; direction: str; entry: float
+        sl: float; tp1: float; tp2: float; tp3: float
+        atr: float = 0.0; score: float = 7.0; rr: float = 2.0
+        regime: str = "TRENDING"; reasons: list = None
+        def __post_init__(self):
+            if self.reasons is None: self.reasons = []
 
 # ══════════════════════════════════════════════════════════════════
 #  DATABASE — logs every signal and outcome for ML training
@@ -508,10 +549,7 @@ class OrderFlowScanner:
         """Send alert and execute trade."""
         self.cooldowns[sig.symbol] = time.time()
 
-        try:
-            from crypto_scanner_bot import send_telegram
-            send_telegram(self._format_signal_msg(sig))
-        except: pass
+        tg(self._format_signal_msg(sig))
 
         print(f"  🔥 {sig.direction} {sig.symbol} | "
               f"OB={sig.ob_ratio:.1f}x | "
@@ -522,7 +560,10 @@ class OrderFlowScanner:
 
         if self.executor:
             try:
-                from trade_executor import Signal as ExSig
+                try:
+                    from trade_executor import Signal as ExSig
+                except ImportError:
+                    ExSig = Signal  # use local fallback
                 ex_sig = ExSig(
                     symbol    = sig.symbol.replace("USDT", "/USDT"),
                     direction = sig.direction,
@@ -552,16 +593,13 @@ class OrderFlowScanner:
         print(f"  DB: {DB_PATH}")
         print(f"{'='*60}\n")
 
-        try:
-            from crypto_scanner_bot import send_telegram
-            send_telegram(
-                f"🤖 <b>OrderFlow {MODE} Bot LIVE</b>\n\n"
-                f"Edge: Orderbook imbalance + large trades + OI + funding\n"
-                f"Coins: {len(COINS)} monitored continuously\n"
-                f"ML: Activates after {ML_MIN_SAMPLES} logged trades\n"
-                f"SL: {SL_PCT*100:.1f}% | TP: {TP_PCT*100:.1f}% | Max hold: {MAX_HOLD_M}min"
-            )
-        except: pass
+        tg(
+            f"🤖 <b>OrderFlow {MODE} Bot LIVE</b>\n\n"
+            f"Edge: Orderbook imbalance + large trades + OI + funding\n"
+            f"Coins: {len(COINS)} monitored continuously\n"
+            f"ML: Activates after {ML_MIN_SAMPLES} logged trades\n"
+            f"SL: {SL_PCT*100:.1f}% | TP: {TP_PCT*100:.1f}% | Max hold: {MAX_HOLD_M}min"
+        )
 
         while True:
             try:
