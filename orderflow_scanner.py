@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ORDERFLOW MOMENTUM SCANNER — v2.1
+ORDERFLOW MOMENTUM SCANNER — v2.2
 Uses ccxt for all market data (works on Railway).
 Long bot: BOT_MODE=LONG (default)
 Short bot: BOT_MODE=SHORT
@@ -11,6 +11,14 @@ v2.1 changes:
  - LARGE_TRADE_COUNT lowered 2   → 1
  - Added _track_outcomes() background thread so ML warmup counter increments
  - VERBOSE defaults to "1" so gate rejections are visible in Railway logs
+
+v2.2 changes:
+ - HTF reversal bias filter: 1h EMA20 + RSI on BTC (refreshed every 30min)
+   LONG signals require BEARISH HTF + oversold conditions (hunting bottoms)
+   SHORT signals require BULLISH HTF + overbought conditions (hunting tops)
+ - Extension gate: price must be ≥1.5% extended from 1h EMA20 (reversal setup)
+ - News blackout: blocks 15min before / 10min after high-impact macro events
+   FOMC live: 30min full blackout. Post-news reversal flow allowed after 10min.
 """
 
 import os, sys, time, json, sqlite3, threading
@@ -84,8 +92,35 @@ def _sym(symbol):
     """BTCUSDT -> BTC/USDT:USDT"""
     return symbol.replace("USDT","") + "/USDT:USDT"
 
-# ── BTC regime cache ───────────────────────────────────────────────
+# ── BTC regime cache (daily MA200) ───────────────────────────────
 _btc_regime_cache = {"regime": "BULL", "ts": 0}
+
+# ── HTF bias cache (1h EMA20 + RSI — refreshed every 30 min) ─────
+# bias: "BULLISH" | "BEARISH" | "NEUTRAL"
+# extended: True when price is ≥1.5% from EMA20 (overextended = reversal ripe)
+_htf_cache = {"bias": "NEUTRAL", "extended": False, "rsi": 50.0,
+              "ema20": 0.0, "price": 0.0, "ts": 0}
+
+# ── High-impact news blackout calendar ────────────────────────────
+# Format: (month, day, hour_utc, minute_utc, label, blackout_pre_min, blackout_post_min)
+# Update monthly. Times are release times in UTC.
+# Pre-window: block N min before. Post-window: block N min after.
+# FOMC press conference gets wider post-window (random 30min moves).
+_NEWS_EVENTS = [
+    # ── April 2026 ──
+    (4,  2, 12, 30, "US Jobs Report",        15, 10),
+    (4,  9, 18,  0, "FOMC Minutes",           15, 30),
+    (4, 10, 12, 30, "US CPI",                 15, 10),
+    (4, 16, 12, 30, "US Retail Sales",        15, 10),
+    (4, 30, 12, 30, "US GDP",                 15, 10),
+    # ── May 2026 ──
+    (5,  2, 12, 30, "US Jobs Report",         15, 10),
+    (5,  7, 18,  0, "FOMC Decision",          15, 30),
+    (5,  7, 18, 30, "FOMC Press Conference",  15, 30),
+    (5, 13, 12, 30, "US CPI",                 15, 10),
+    (5, 15, 12, 30, "US Retail Sales",        15, 10),
+    (5, 29, 12, 30, "US GDP",                 15, 10),
+]
 
 # ── ML model globals ───────────────────────────────────────────────
 _long_model  = None
@@ -335,6 +370,81 @@ def retrain_ml(db_path, models_dir, mode):
     except Exception as e:
         print(f"  [ML retrain err] {e}")
 
+# ── HTF Reversal Bias ─────────────────────────────────────────────
+def get_htf_bias() -> dict:
+    """
+    Computes BTC 1h bias for reversal hunting. Refreshed every 30 minutes.
+
+    BULLISH bias  = price above 1h EMA20  → hunt SHORTs (fade the uptrend)
+    BEARISH bias  = price below 1h EMA20  → hunt LONGs  (fade the downtrend)
+    NEUTRAL       = price within 0.3% of EMA20 — too choppy, skip
+
+    Extended flag = price ≥1.5% from EMA20 — overextended = reversal ripe
+    RSI: require >55 for short setups, <45 for long setups (exhaustion confirmation)
+    """
+    global _htf_cache
+    if time.time() - _htf_cache["ts"] < 1800:
+        return _htf_cache
+    try:
+        ohlcv  = _ex.fetch_ohlcv("BTC/USDT:USDT", "1h", limit=50)
+        if len(ohlcv) < 26:
+            return _htf_cache
+        closes = [k[4] for k in ohlcv]
+        price  = closes[-1]
+        # EMA20
+        k_ema = 2 / (20 + 1)
+        ema   = sum(closes[:20]) / 20
+        for c in closes[20:]:
+            ema = c * k_ema + ema * (1 - k_ema)
+        # RSI14
+        gains, losses = [], []
+        for i in range(-14, 0):
+            diff = closes[i] - closes[i-1]
+            gains.append(max(diff, 0))
+            losses.append(max(-diff, 0))
+        avg_gain = sum(gains) / 14
+        avg_loss = sum(losses) / 14
+        rsi = 100 - (100 / (1 + avg_gain / avg_loss)) if avg_loss > 0 else 50.0
+        # Bias
+        dist_pct = (price - ema) / ema
+        if   dist_pct >  0.003: bias = "BULLISH"
+        elif dist_pct < -0.003: bias = "BEARISH"
+        else:                    bias = "NEUTRAL"
+        extended = abs(dist_pct) >= 0.015
+        result = {"bias": bias, "extended": extended, "rsi": round(rsi, 1),
+                  "ema20": round(ema, 2), "price": round(price, 2), "ts": time.time()}
+        _htf_cache = result
+        print(f"  [HTF] BTC ${price:,.0f} | EMA20 ${ema:,.0f} | "
+              f"dist {dist_pct*100:+.2f}% | RSI {rsi:.0f} | "
+              f"Bias: {bias} | Extended: {extended}")
+        return result
+    except Exception as e:
+        print(f"  [HTF err] {e}")
+        return _htf_cache
+
+
+def is_news_blackout() -> tuple:
+    """
+    Returns (blocked: bool, reason: str).
+    Blocks pre/post window around high-impact macro events.
+    Post-event flow is allowed after the blackout — reversals often start there.
+    """
+    now = datetime.now(timezone.utc)
+    for month, day, hour, minute, label, pre_min, post_min in _NEWS_EVENTS:
+        try:
+            event_dt = datetime(now.year, month, day, hour, minute, tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        diff_min = (now - event_dt).total_seconds() / 60
+        if -pre_min <= diff_min <= post_min:
+            if diff_min < 0:
+                reason = f"{label} in {abs(diff_min):.0f}min — pre-event blackout"
+            else:
+                reason = f"{label} {diff_min:.0f}min ago — post-event blackout"
+            return True, reason
+    return False, ""
+
+
 # ── Main scanner ───────────────────────────────────────────────────
 class Scanner:
     def __init__(self):
@@ -501,11 +611,48 @@ class Scanner:
             direction = "LONG" if is_long else "SHORT"
             print(f"  [{symbol}] ✅ G1:OB {ob:.2f} → {direction}")
 
-            # BTC regime gate
-            regime = get_btc_regime()
-            if direction == "LONG" and regime == "BEAR":
-                print(f"  [{symbol}] ❌ BEAR regime — skipping LONG")
+            # ── News blackout gate ────────────────────────────────────
+            blocked, news_reason = is_news_blackout()
+            if blocked:
+                print(f"  [{symbol}] ❌ News blackout: {news_reason}")
                 return None
+
+            # ── HTF Reversal Bias gate ────────────────────────────────
+            # Hunting REVERSALS: short into strength, long into weakness.
+            # SHORT needs BULLISH HTF (overbought trend to fade)
+            # LONG  needs BEARISH HTF (oversold trend to fade)
+            # Both need price extended ≥1.5% from 1h EMA20
+            # RSI confirms exhaustion before we fade
+            htf      = get_htf_bias()
+            bias     = htf["bias"]
+            extended = htf["extended"]
+            rsi      = htf["rsi"]
+
+            if bias == "NEUTRAL":
+                print(f"  [{symbol}] ❌ HTF neutral — no clear trend to fade")
+                return None
+            if direction == "SHORT" and bias != "BULLISH":
+                print(f"  [{symbol}] ❌ HTF {bias} — need BULLISH bias to short (reversal)")
+                return None
+            if direction == "LONG" and bias != "BEARISH":
+                print(f"  [{symbol}] ❌ HTF {bias} — need BEARISH bias to long (reversal)")
+                return None
+            if not extended:
+                dist = abs(htf["price"] - htf["ema20"]) / htf["ema20"] * 100
+                print(f"  [{symbol}] ❌ Not extended ({dist:.2f}% from EMA20, need ≥1.5%)")
+                return None
+            if direction == "SHORT" and rsi < 55:
+                print(f"  [{symbol}] ❌ RSI {rsi} — need >55 for SHORT reversal")
+                return None
+            if direction == "LONG" and rsi > 45:
+                print(f"  [{symbol}] ❌ RSI {rsi} — need <45 for LONG reversal")
+                return None
+            print(f"  [{symbol}] ✅ HTF: {bias} | Extended | RSI {rsi:.0f} → reversal setup")
+
+            # BTC macro regime — logged for context only
+            regime = get_btc_regime()
+            if VERBOSE:
+                print(f"  [{symbol}] ℹ️  Macro regime: {regime}")
 
             # Gate 2: Large trades (count ≥ 1 trade of ≥ $5k in last 5 min)
             lt   = get_large_trades(symbol)
