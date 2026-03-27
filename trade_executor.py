@@ -622,10 +622,40 @@ class TradeExecutor:
                 tg(f"⚠️ Insufficient available margin: ${avail:.2f}")
                 return False
 
-            score     = getattr(sig, "score", 5.5)
-            regime    = getattr(sig, "regime", "RANGING")
-            conv_risk = 0.005 if regime == "VOLATILE" else 0.01
+            score  = getattr(sig, "score", 5.5)
+            regime = getattr(sig, "regime", "REVERSAL")
+
+            # ── Score-based position sizing ───────────────────────
+            # Base risk is 1% of account. Score scales it up or down.
+            # This concentrates capital on the highest-conviction setups
+            # and reduces exposure on marginal ones.
+            #
+            # Score  Multiplier  Effective risk
+            #  9–10    2.0x        2.0% of account  (liq cascade + extreme RSI)
+            #  8–9     1.5x        1.5% of account  (strong multi-factor setup)
+            #  7–8     1.25x       1.25% of account (solid setup)
+            #  6–7     1.0x        1.0% of account  (baseline)
+            #  5–6     0.75x       0.75% of account (marginal — passed all gates but barely)
+            #  <5      0.5x        0.5% of account  (should rarely occur)
+            #
+            # Hard cap: never risk more than 2% on a single trade regardless of score.
+            # Hard floor: never risk less than 0.5% (keeps trades meaningful).
+            if   score >= 9.0: risk_mult = 2.00
+            elif score >= 8.0: risk_mult = 1.50
+            elif score >= 7.0: risk_mult = 1.25
+            elif score >= 6.0: risk_mult = 1.00
+            elif score >= 5.0: risk_mult = 0.75
+            else:              risk_mult = 0.50
+
+            # Volatile regime halves size regardless of score
+            if regime == "VOLATILE":
+                risk_mult *= 0.5
+
+            base_risk = 0.01  # 1% base
+            conv_risk = max(0.005, min(0.02, base_risk * risk_mult))
             risk_usd  = balance * conv_risk
+            print(f"  [EX] Score {score:.1f} → {risk_mult}x risk = "
+                  f"${risk_usd:.2f} ({conv_risk*100:.2f}% of ${balance:.2f})")
 
             sl_dist = abs(entry - sl) / entry
             if sl_dist <= 0:
