@@ -22,7 +22,7 @@ v2.2 changes:
 """
 
 import os, sys, time, json, sqlite3, threading
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from dataclasses import dataclass
 import pandas as pd
 import numpy as np
@@ -106,14 +106,14 @@ _htf_cache = {"bias": "NEUTRAL", "extended": False, "rsi": 50.0,
 # Update monthly. Times are release times in UTC.
 # Pre-window: block N min before. Post-window: block N min after.
 # FOMC press conference gets wider post-window (random 30min moves).
-_NEWS_EVENTS = [
-    # ── April 2026 ──
+_NEWS_FALLBACK = [
+    # Hardcoded fallback — used when FINNHUB_API_KEY not set or API unavailable
+    # (month, day, hour_utc, minute_utc, label, pre_min, post_min)
     (4,  2, 12, 30, "US Jobs Report",        15, 10),
     (4,  9, 18,  0, "FOMC Minutes",           15, 30),
     (4, 10, 12, 30, "US CPI",                 15, 10),
     (4, 16, 12, 30, "US Retail Sales",        15, 10),
     (4, 30, 12, 30, "US GDP",                 15, 10),
-    # ── May 2026 ──
     (5,  2, 12, 30, "US Jobs Report",         15, 10),
     (5,  7, 18,  0, "FOMC Decision",          15, 30),
     (5,  7, 18, 30, "FOMC Press Conference",  15, 30),
@@ -121,6 +121,10 @@ _NEWS_EVENTS = [
     (5, 15, 12, 30, "US Retail Sales",        15, 10),
     (5, 29, 12, 30, "US GDP",                 15, 10),
 ]
+
+# FOMC keywords — these events get a wider 30min post-blackout window
+_FOMC_KEYWORDS = ["fomc", "federal reserve", "fed decision", "powell",
+                  "interest rate decision", "monetary policy"]
 
 # ── ML model globals ───────────────────────────────────────────────
 _long_model  = None
@@ -423,20 +427,106 @@ def get_htf_bias() -> dict:
         return _htf_cache
 
 
+def _fetch_news_events() -> list:
+    """
+    Fetch next 7 days of high-impact US economic events from FinnHub.
+    Returns list of dicts: {dt, label, pre_min, post_min}
+    Falls back to _NEWS_FALLBACK if API key missing or request fails.
+    Requires FINNHUB_API_KEY in environment (free at finnhub.io).
+    """
+    api_key = os.getenv("FINNHUB_API_KEY", "")
+    if not api_key:
+        # Build fallback list from hardcoded calendar
+        now = datetime.now(timezone.utc)
+        events = []
+        for month, day, hour, minute, label, pre_min, post_min in _NEWS_FALLBACK:
+            try:
+                dt = datetime(now.year, month, day, hour, minute, tzinfo=timezone.utc)
+                events.append({"dt": dt, "label": label,
+                               "pre_min": pre_min, "post_min": post_min})
+            except ValueError:
+                pass
+        print(f"  [News] No FINNHUB_API_KEY — using {len(events)} hardcoded events")
+        return events
+
+    try:
+        now       = datetime.now(timezone.utc)
+        date_from = now.strftime("%Y-%m-%d")
+        date_to   = (now + timedelta(days=7)).strftime("%Y-%m-%d")
+        r = requests.get(
+            "https://finnhub.io/api/v1/calendar/economic",
+            params={"from": date_from, "to": date_to, "token": api_key},
+            timeout=10
+        )
+        data   = r.json()
+        raw    = data.get("economicCalendar", [])
+        events = []
+        for e in raw:
+            # Only US high-impact events (impact == 3)
+            if e.get("country", "").upper() != "US":
+                continue
+            if int(e.get("impact", 0) or 0) < 3:
+                continue
+            try:
+                dt    = datetime.fromisoformat(
+                    e["time"].replace("Z", "+00:00"))
+                label = e.get("event", "Unknown event")
+                # FOMC events get wider post-blackout window
+                is_fomc = any(kw in label.lower() for kw in _FOMC_KEYWORDS)
+                post_min = 30 if is_fomc else 10
+                events.append({"dt": dt, "label": label,
+                               "pre_min": 15, "post_min": post_min})
+            except Exception:
+                continue
+        print(f"  [News] Fetched {len(events)} high-impact US events "
+              f"(next 7 days) from FinnHub")
+        return events
+    except Exception as e:
+        print(f"  [News] FinnHub fetch failed: {e} — using hardcoded fallback")
+        return _fetch_news_events.__wrapped_fallback__()
+
+
+def _news_fallback_events() -> list:
+    now = datetime.now(timezone.utc)
+    events = []
+    for month, day, hour, minute, label, pre_min, post_min in _NEWS_FALLBACK:
+        try:
+            dt = datetime(now.year, month, day, hour, minute, tzinfo=timezone.utc)
+            events.append({"dt": dt, "label": label,
+                           "pre_min": pre_min, "post_min": post_min})
+        except ValueError:
+            pass
+    return events
+
+
+def _refresh_news_cache():
+    """Refresh the news cache every 6 hours."""
+    global _NEWS_CACHE
+    if time.time() - _NEWS_CACHE["ts"] < 21600:  # 6 hour cache
+        return
+    try:
+        events = _fetch_news_events()
+    except Exception:
+        events = _news_fallback_events()
+    _NEWS_CACHE = {"events": events, "ts": time.time()}
+    print(f"  [News] Cache refreshed — {len(events)} events loaded")
+
+
 def is_news_blackout() -> tuple:
     """
     Returns (blocked: bool, reason: str).
-    Blocks pre/post window around high-impact macro events.
-    Post-event flow is allowed after the blackout — reversals often start there.
+    Auto-fetches calendar from FinnHub every 6 hours.
+    Blocks pre-event (unpredictable spike) and brief post-event (noise).
+    Allows trading AFTER blackout — best reversal flow often starts there.
     """
+    _refresh_news_cache()
     now = datetime.now(timezone.utc)
-    for month, day, hour, minute, label, pre_min, post_min in _NEWS_EVENTS:
-        try:
-            event_dt = datetime(now.year, month, day, hour, minute, tzinfo=timezone.utc)
-        except ValueError:
-            continue
-        diff_min = (now - event_dt).total_seconds() / 60
+    for event in _NEWS_CACHE["events"]:
+        diff_min = (now - event["dt"]).total_seconds() / 60
+        pre_min  = event["pre_min"]
+        post_min = event["post_min"]
         if -pre_min <= diff_min <= post_min:
+            label = event["label"]
             if diff_min < 0:
                 reason = f"{label} in {abs(diff_min):.0f}min — pre-event blackout"
             else:
