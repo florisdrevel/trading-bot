@@ -779,6 +779,13 @@ class TradeExecutor:
 
     def _check_position(self, trade: ActiveTrade):
         try:
+            # Don't check for at least 90 seconds after open —
+            # Bitget API has propagation lag and returns empty immediately after fill.
+            # This was causing phantom closes on brand new positions.
+            age_seconds = time.time() - trade.open_time
+            if age_seconds < 90:
+                return
+
             pos      = self.client.get_position(trade.symbol)
             pos_size = float(pos.get("total", 0)) if pos else 0
             try:
@@ -788,12 +795,14 @@ class TradeExecutor:
                 min_sz = 0.001
 
             if pos is None or pos_size < min_sz:
+                # Require 3 consecutive empty reads (was 2) before confirming close
+                # Extra safety against transient API hiccups
                 trade._close_strikes = getattr(trade, "_close_strikes", 0) + 1
-                if trade._close_strikes >= 2:
+                if trade._close_strikes >= 3:
                     self._handle_close(trade)
                 else:
                     print(f"  [CHECK] {trade.symbol}: position appears gone "
-                          f"(strike {trade._close_strikes}/2) — confirming...")
+                          f"(strike {trade._close_strikes}/3) — confirming...")
                 return
             else:
                 trade._close_strikes = 0
