@@ -47,6 +47,11 @@ class Signal:
 # ══════════════════════════════════════════════════════════════════════
 #  CONFIG
 # ══════════════════════════════════════════════════════════════════════
+# Bot identity — mirrors scanner
+_BOT_MODE = os.getenv("BOT_MODE", "LONG")
+_BOT_ICON = "🤖🚀" if _BOT_MODE == "LONG" else "🤖☄️"
+_BOT_NAME = f"{_BOT_ICON} Long-Bot" if _BOT_MODE == "LONG" else f"{_BOT_ICON} Short-Bot"
+
 BITGET_API_KEY     = os.getenv("BITGET_API_KEY", "")
 BITGET_SECRET_KEY  = os.getenv("BITGET_SECRET_KEY", "")
 BITGET_PASSPHRASE  = os.getenv("BITGET_PASSPHRASE", "")
@@ -938,7 +943,7 @@ class TradeExecutor:
         trade.realised_pnl += partial_pnl
         self._move_sl(trade, trade.entry_price, "TP1 hit → break-even")
         sign = "+" if partial_pnl >= 0 else ""
-        tg(f"💰 <b>TP1 HIT — {trade.symbol}</b>\n"
+        tg(f"{_BOT_NAME} 💰 <b>TP1 HIT — {trade.symbol}</b>\n"
            f"50% closed @ {_fp(current_price)}\n"
            f"Locked: ${sign}{partial_pnl:.2f}\n"
            f"🏃 Runner trailing 2% from peak\n"
@@ -1075,11 +1080,10 @@ class TradeExecutor:
         sl_pct       = abs(t.entry_price - t.sl) / t.entry_price * 100
         tp2_pct      = abs(t.tp2 - t.entry_price) / t.entry_price * 100
         rr           = tp2_pct / sl_pct if sl_pct > 0 else 0
-        emoji        = "📈" if t.direction == "LONG" else "📉"
         atr_pct_t    = abs(t.tp1 - t.entry_price) / t.entry_price * 100 if t.entry_price > 0 else 2.0
         callback_pct = round(max(1.0, min(3.0, atr_pct_t * 0.6)), 1)
         return (
-            f"{emoji} <b>TRADE OPENED — {t.symbol}</b>\n"
+            f"{_BOT_NAME} <b>TRADE OPENED — {t.symbol}</b>\n"
             f"{t.confidence} · Score {t.score:.1f} · {t.session}\n\n"
             f"<b>Entry</b>     {_fp(t.entry_price)}\n"
             f"<b>Direction</b> {t.direction} · <b>{t.leverage}x</b>\n"
@@ -1095,7 +1099,7 @@ class TradeExecutor:
     def _fmt_tp2(self, t: ActiveTrade, price: float, pnl: float) -> str:
         sign = "+" if pnl >= 0 else ""
         return (
-            f"💰 <b>TP2 HIT — {t.symbol}</b>\n\n"
+            f"{_BOT_NAME} 💰 <b>TP2 HIT — {t.symbol}</b>\n\n"
             f"Partial: ${sign}{pnl:.2f}\n"
             f"Realised: ${t.realised_pnl:+.2f}\n\n"
             f"🏃 Runner active — SL locked at TP1 ({_fp(t.tp1)})\n"
@@ -1109,7 +1113,7 @@ class TradeExecutor:
         hold_h  = (time.time() - t.open_time) / 3600
         pnl_pct = total_pnl / t.entry_equity * 100 if t.entry_equity > 0 else 0
         return (
-            f"{emoji} <b>TRADE CLOSED — {outcome}</b>\n"
+            f"{_BOT_NAME} {emoji} <b>TRADE CLOSED — {outcome}</b>\n"
             f"{t.symbol} {t.direction}\n\n"
             f"Entry:  {_fp(t.entry_price)}\n"
             f"P&L:    <b>${sign}{total_pnl:.2f} ({sign}{pnl_pct:.2f}%)</b>\n"
