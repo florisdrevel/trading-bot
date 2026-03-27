@@ -47,7 +47,7 @@ FUNDING_MAX_LONG  = 0.0003
 FUNDING_MIN_SHORT =-0.0001
 OI_CHANGE_LONG    = 0.001   # was 0.005 — OI rising 0.1% for LONG
 OI_CHANGE_SHORT   =-0.001   # was -0.005 — OI falling 0.1% for SHORT
-VWAP_DISTANCE_MAX = 0.015
+VWAP_DISTANCE_MAX = 0.030   # raised from 0.015 — 1.5% was too tight for trending markets
 
 SL_PCT     = 0.008
 TP_PCT     = 0.016
@@ -210,8 +210,13 @@ def get_oi_change(symbol: str) -> float:
     except: return 0.0
 
 def get_vwap(symbol: str) -> float:
+    """Returns session VWAP (last 4h on 5m bars = 48 candles).
+    Using 24h VWAP (288 candles) caused signals to fail G5 during trending
+    sessions where price legitimately stays far from the daily average.
+    4h session VWAP is more responsive and relevant for intraday momentum.
+    """
     try:
-        ohlcv = _ex.fetch_ohlcv(_sym(symbol), "5m", limit=288)
+        ohlcv = _ex.fetch_ohlcv(_sym(symbol), "5m", limit=48)  # 4h session
         if not ohlcv: return 0.0
         tp_vol = sum(((k[2]+k[3]+k[4])/3)*k[5] for k in ohlcv)
         vol    = sum(k[5] for k in ohlcv)
