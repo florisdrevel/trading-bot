@@ -42,6 +42,10 @@ import ccxt
 MODE    = os.getenv("BOT_MODE", "LONG")
 VERBOSE = os.getenv("VERBOSE", "1") == "1"
 
+# Bot identity used in all Telegram messages
+BOT_ICON = "🤖🚀" if MODE == "LONG" else "🤖☄️"
+BOT_NAME = f"{BOT_ICON} Long-Bot" if MODE == "LONG" else f"{BOT_ICON} Short-Bot"
+
 COINS = [
     "BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT","XRPUSDT",
     "ADAUSDT","AVAXUSDT","LINKUSDT","DOGEUSDT","LTCUSDT",
@@ -911,11 +915,10 @@ class Scanner:
         self.cooldowns[sig["symbol"]] = time.time()
         self._write_active(sig["symbol"], sig["direction"])
 
-        e    = "📈" if sig["direction"] == "LONG" else "📉"
         liq  = " 🚨 LIQ CASCADE" if sig.get("is_liq") else ""
         rr   = round(sig["tp_pct"] / sig["sl_pct"], 1) if sig["sl_pct"] > 0 else 2.0
 
-        tg(f"{e} <b>REVERSAL {sig['direction']} — {sig['symbol']}</b>{liq}\n\n"
+        tg(f"{BOT_NAME} <b>REVERSAL {sig['direction']} — {sig['symbol']}</b>{liq}\n\n"
            f"Entry  <b>${sig['entry']:.6g}</b>\n"
            f"🛑 SL   ${sig['sl']:.6g}  (-{sig['sl_pct']*100:.2f}%)\n"
            f"🎯 TP   ${sig['tp']:.6g}  (+{sig['tp_pct']*100:.2f}%)  R/R {rr}x\n\n"
@@ -1039,8 +1042,7 @@ class Scanner:
                     bal = f"${self.executor.client.get_balance():.2f}"
             except: pass
 
-            e = "📈" if MODE == "LONG" else "📉"
-            tg(f"{e} <b>Daily Summary [{MODE}] — {today}</b>\n\n"
+            tg(f"{BOT_NAME} <b>Daily Summary — {today}</b>\n\n"
                f"💰 Wallet: <b>{bal} USDT</b>\n\n"
                f"Today: {n} trades | {w}W/{l}L | avg {(avg or 0)*100:+.2f}%\n"
                f"All time: {at} trades | {aw}W | total {(ap or 0)*100:+.2f}%\n\n"
@@ -1089,14 +1091,20 @@ class Scanner:
                 if b: bal = f"${b:.2f} USDT"
         except: pass
 
-        e = "📈" if MODE == "LONG" else "📉"
-        htf = get_htf_bias()
-        tg(f"{e} <b>Reversal Bot v3.0 [{MODE}] LIVE</b>\n\n"
+        htf  = get_htf_bias()
+        ml_n = count_completed()
+        if (_long_model or _short_model) and ml_n >= ML_MIN_SAMPLES:
+            ml_status = f"✅ Active ({ml_n} trades)"
+        else:
+            ml_status = f"⏳ Warming ({ml_n}/{ML_MIN_SAMPLES})"
+        gate_chain = ("OB → HTF → CoinRSI → LT → Funding → Vol → Wick → "
+                      + ("ML ✅" if ml_n >= ML_MIN_SAMPLES else "ML ⏳"))
+        tg(f"{BOT_NAME} <b>Live</b>\n\n"
            f"💰 Wallet: <b>{bal}</b>\n"
            f"HTF: {htf['bias']} | RSI: {htf['rsi']:.0f} | "
            f"Ext: {htf['dist_pct']*100:+.2f}%\n"
-           f"ML: {'Active' if _long_model or _short_model else f'Warming (0/{ML_MIN_SAMPLES})'}\n"
-           f"Gates: OB → HTF → CoinRSI → LT → Funding → Vol → Wick → ML")
+           f"ML: {ml_status}\n"
+           f"Gates: {gate_chain}")
 
         while True:
             try:
