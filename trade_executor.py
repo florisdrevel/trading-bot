@@ -663,29 +663,19 @@ class TradeExecutor:
             self.client.set_leverage(symbol, leverage, hold_side)
             time.sleep(0.3)
 
-            # Step 2: Limit entry — 0.1% inside current price, 30s timeout
-            # Orderflow signals are momentum-based: fill quickly or the move has passed.
+            # Step 2: Market entry — fire immediately
+            # Orderflow signals are momentum-based: the edge is in acting on confirmed
+            # large-trade + OB imbalance NOW. A limit order risks missing the move
+            # entirely for negligible fill improvement (~$0.01 on our position sizes).
+            # Spread on BTC/ETH/SOL perpetuals is typically 0.01-0.02% — acceptable.
             entry_side = "buy" if direction == "LONG" else "sell"
             oid        = _client_oid("entry")
-            limit_px   = entry * (0.999 if direction == "LONG" else 1.001)
-            order      = self.client.place_limit_order(
-                symbol, entry_side, qty, limit_px, client_oid=oid)
+            order      = self.client.place_market_order(
+                symbol, entry_side, qty, client_oid=oid)
             order_id   = order.get("orderId", "") if order else ""
-            print(f"  [EX] Limit entry placed @ {limit_px:.4f}, waiting 30s for fill...")
-            time.sleep(30)
-
-            # Check if filled
-            pos_check = self.client.get_position(symbol)
-            filled_qty = float(pos_check.get("total", 0)) if pos_check else 0
-            if filled_qty < qty * 0.5:
-                # Not filled — cancel and skip cleanly
-                if order_id:
-                    self.client.cancel_order(symbol, order_id)
-                print(f"  [EX] Limit entry not filled in 30s — signal expired, skipping")
-                return False
-
-            actual_price = self._get_fill_price(symbol, order_id) or limit_px
-            print(f"  [EX] Limit entry filled at {actual_price}")
+            time.sleep(1.0)  # brief pause for fill to register
+            actual_price = self._get_fill_price(symbol, order_id) or entry
+            print(f"  [EX] Market entry filled at {actual_price}")
 
             # Read actual leverage from position
             try:
