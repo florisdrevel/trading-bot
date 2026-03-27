@@ -69,8 +69,8 @@ SL_MULT            = 1.5
 TP1_MULT           = 1.0
 TP2_MULT           = 3.5
 TP3_MULT           = 5.0
-TP1_CLOSE_PCT      = 0.25
-TP2_CLOSE_PCT      = 0.35
+TP1_CLOSE_PCT      = 0.50   # close 50% at fixed TP1 (+1.6%)
+TP2_CLOSE_PCT      = 0.50   # runner: remaining 50% on trailing stop
 TP3_CLOSE_PCT      = 0.40
 
 MONITOR_INTERVAL   = 10
@@ -715,33 +715,66 @@ class TradeExecutor:
                 tg(f"🚨 <b>TRADE CLOSED — SL could not be placed</b>\n{symbol} closed to protect capital.")
                 return False
 
-            # Step 4: Native Bitget trailing stop — activates at TP1, trails from peak
+            # Step 4: Hybrid exit — fixed TP on 50%, trailing stop on remaining 50%
+            #
+            # TP1 (fixed limit, reduce-only):
+            #   Closes exactly 50% of position at +1.6% — locks in real profit
+            #   on every winning trade regardless of what happens after.
+            #
+            # Trailing stop (moving_plan, remaining 50%):
+            #   Activates immediately (not waiting for TP1 to fill first).
+            #   Trails 1.5% from peak — catches big trend moves.
+            #   If TP1 fills first, trail covers the runner automatically.
+            #   If SL hits before either, full position closed by SL.
+            #
             tp1_order_id = ""
             tp2_order_id = ""
             try:
                 sym_info_t    = self.client.get_symbol_info(symbol)
                 price_place_t = int(sym_info_t.get("pricePlace", 4))
                 vol_place_t   = int(sym_info_t.get("volumePlace", 2))
-                atr_pct_t     = (getattr(sig, "atr", 0) / actual_price * 100) if actual_price > 0 else 2.0
-                callback_pct  = round(max(1.0, min(3.0, atr_pct_t * 0.6)), 1)
-                trail_hold_side = "buy" if direction == "LONG" else "sell"
-                trail_body = {
-                    "symbol":       _bg_symbol(symbol),
-                    "productType":  PRODUCT_TYPE,
-                    "marginCoin":   MARGIN_COIN,
-                    "planType":     "moving_plan",
-                    "triggerPrice": f"{tp1:.{price_place_t}f}",
-                    "triggerType":  "mark_price",
-                    "rangeRate":    str(int(callback_pct)),
-                    "holdSide":     trail_hold_side,
-                    "size":         f"{qty:.{vol_place_t}f}",
-                }
-                result = self.client._request(
-                    "POST", "/api/v2/mix/order/place-tpsl-order", body=trail_body)
-                print(f"  [EX] Trailing stop response: {result}")
-                print(f"  [EX] ✅ Trailing stop: activates @ {_fp(tp1)}, callback {callback_pct}%")
+
+                # Half position sizes
+                qty_tp1    = round(qty * TP1_CLOSE_PCT, vol_place_t)   # 50%
+                qty_runner = round(qty - qty_tp1, vol_place_t)          # remaining 50%
+                min_size   = float(sym_info_t.get("minTradeNum", 0.001))
+
+                # ── Fixed TP1 limit order (reduce-only) ──────────────
+                if qty_tp1 >= min_size:
+                    close_side = "sell" if direction == "LONG" else "buy"
+                    tp1_result = self.client.place_limit_order(
+                        symbol, close_side, qty_tp1, tp1,
+                        reduce_only=True, client_oid=_client_oid("tp1_fix"))
+                    tp1_order_id = tp1_result.get("orderId", "") if tp1_result else ""
+                    print(f"  [EX] ✅ Fixed TP1 limit: {close_side} {qty_tp1} @ {_fp(tp1)}")
+                else:
+                    print(f"  [EX] TP1 qty {qty_tp1} below min {min_size} — skipping partial")
+
+                # ── Trailing stop on runner (remaining 50%) ───────────
+                # Activates immediately at entry price so it follows from the start.
+                # Trails 1.5% from peak — wide enough to survive normal pullbacks.
+                if qty_runner >= min_size:
+                    trail_hold_side = "buy" if direction == "LONG" else "sell"
+                    trail_body = {
+                        "symbol":       _bg_symbol(symbol),
+                        "productType":  PRODUCT_TYPE,
+                        "marginCoin":   MARGIN_COIN,
+                        "planType":     "moving_plan",
+                        "triggerPrice": f"{actual_price:.{price_place_t}f}",
+                        "triggerType":  "mark_price",
+                        "rangeRate":    "2",   # 1.5% callback — Bitget takes integer %
+                        "holdSide":     trail_hold_side,
+                        "size":         f"{qty_runner:.{vol_place_t}f}",
+                    }
+                    trail_result = self.client._request(
+                        "POST", "/api/v2/mix/order/place-tpsl-order", body=trail_body)
+                    print(f"  [EX] ✅ Trailing stop: runner {qty_runner} "
+                          f"@ 2% callback from {_fp(actual_price)}")
+                else:
+                    print(f"  [EX] Runner qty {qty_runner} below min — trail skipped")
+
             except Exception as _te:
-                print(f"  [EX] ⚠️ Trailing stop FAILED: {_te}")
+                print(f"  [EX] ⚠️ TP/Trail setup FAILED: {_te}")
 
             # Record trade
             trade = ActiveTrade(
@@ -875,10 +908,10 @@ class TradeExecutor:
         trade.realised_pnl += partial_pnl
         self._move_sl(trade, trade.entry_price, "TP1 hit → break-even")
         sign = "+" if partial_pnl >= 0 else ""
-        tg(f"✅ <b>TP1 HIT — {trade.symbol}</b>\n"
-           f"Closed 25% @ {_fp(current_price)}\n"
-           f"Partial: ${sign}{partial_pnl:.2f}\n"
-           f"SL → break-even {_fp(trade.entry_price)}\n"
+        tg(f"💰 <b>TP1 HIT — {trade.symbol}</b>\n"
+           f"50% closed @ {_fp(current_price)}\n"
+           f"Locked: ${sign}{partial_pnl:.2f}\n"
+           f"🏃 Runner trailing 2% from peak\n"
            f"<i>{_now()}</i>")
 
     def _handle_tp2(self, trade: ActiveTrade, pos: dict):
@@ -1023,7 +1056,8 @@ class TradeExecutor:
             f"<b>Notional</b>  ~${notional:.2f}\n"
             f"<b>Risk</b>      ${t.risk_usd:.2f}\n\n"
             f"🛑 <b>SL</b>   {_fp(t.sl)}  ({sl_pct:.2f}%)\n"
-            f"🎯 <b>Trail</b> activates @ {_fp(t.tp1)} → trails {callback_pct}% from peak\n"
+            f"💰 <b>TP1</b>  {_fp(t.tp1)}  (+1.6%) — closes 50% fixed\n"
+            f"🏃 <b>Trail</b> 2% callback on runner (50%) — active now\n"
             f"💰 <b>TP2</b>  {_fp(t.tp2)}  (+{tp2_pct:.1f}%)  R/R {rr:.1f}x\n\n"
             f"<b>Wallet:</b> ${balance:.2f}  |  <i>{_now()}</i>"
         )
