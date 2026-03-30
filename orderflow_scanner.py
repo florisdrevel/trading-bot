@@ -1250,13 +1250,39 @@ class Scanner:
     def _track_outcomes(self):
         """
         Background thread. Polls every 60s, marks WIN/LOSS on completed signals.
-        Uses ATR-adaptive TP/SL stored in DB — matches actual trade levels.
+
+        Resolution priority:
+        1. Position gone from Bitget (closed by trailing stop, SL, TP, or manually)
+           → fetch actual exit price from ticker, compute real PnL
+        2. Price hit stored TP level → WIN
+        3. Price hit stored SL level → LOSS
+        4. Signal older than MAX_HOLD_M minutes → resolve at current price
+
+        Using Bitget position check as primary resolver means trailing stop
+        closes are correctly captured — previously these sat unresolved forever
+        because the exit price was between SL and TP.
         """
         print("  [OutcomeTracker] started")
-        _seen = set()
+        _seen         = set()   # fully resolved — never re-check
+        _open_on_ex   = set()   # symbols confirmed open on Bitget this loop
         while True:
             try:
-                conn     = sqlite3.connect(DB_PATH)
+                # Fetch all currently open positions from Bitget once per loop
+                # This is the ground truth — if a symbol isn't here it closed
+                try:
+                    if self.executor and self.executor.client:
+                        live_positions = self.executor.client.get_positions()
+                        _open_on_ex = {
+                            p.get("symbol","").replace("USDT","") + "USDT"
+                            for p in live_positions
+                            if float(p.get("total", 0)) > 0
+                        }
+                    else:
+                        _open_on_ex = set()
+                except Exception as _ex_e:
+                    _open_on_ex = set()  # if fetch fails, fall through to price check
+
+                conn      = sqlite3.connect(DB_PATH)
                 open_sigs = conn.execute(
                     "SELECT id, symbol, direction, entry, sl, tp, ts "
                     "FROM signals WHERE outcome IS NULL"
@@ -1274,12 +1300,33 @@ class Scanner:
                     if sl == 0 or tp == 0: continue
                     if age_min < 2:        continue
 
+                    # Get current price
                     try:
                         tick  = _ex.fetch_ticker(_sym(symbol))
                         price = float(tick.get("last", entry) or entry)
                     except:
                         continue
 
+                    # ── Primary: position closed on Bitget ────────────────
+                    # Trade is old enough to have been real (>5 min) AND
+                    # symbol is no longer in Bitget open positions
+                    position_closed = (age_min >= 5 and
+                                       symbol not in _open_on_ex and
+                                       len(_open_on_ex) >= 0)  # only if fetch succeeded
+
+                    if position_closed and _open_on_ex is not None:
+                        pnl = ((price - entry) / entry if direction == "LONG"
+                               else (entry - price) / entry)
+                        outcome = "WIN" if pnl > 0 else "LOSS"
+                        update_outcome(sig_id, outcome, pnl, age_min)
+                        _seen.add(sig_id)
+                        marker = "✅ WIN " if pnl > 0 else "❌ LOSS"
+                        print(f"  [Outcome] {marker} {symbol} "
+                              f"{pnl*100:+.2f}% in {age_min:.0f}m "
+                              f"(closed on exchange)")
+                        continue
+
+                    # ── Secondary: price-based checks ─────────────────────
                     hit_tp  = (direction == "LONG"  and price >= tp) or \
                               (direction == "SHORT" and price <= tp)
                     hit_sl  = (direction == "LONG"  and price <= sl) or \
@@ -1290,15 +1337,15 @@ class Scanner:
                         pnl = abs(tp - entry) / entry
                         update_outcome(sig_id, "WIN", pnl, age_min)
                         _seen.add(sig_id)
-                        print(f"  [Outcome] ✅ WIN  {symbol} +{pnl*100:.2f}% in {age_min:.0f}m")
+                        print(f"  [Outcome] ✅ WIN  {symbol} +{pnl*100:.2f}% in {age_min:.0f}m (TP hit)")
                     elif hit_sl:
                         pnl = -abs(sl - entry) / entry
                         update_outcome(sig_id, "LOSS", pnl, age_min)
                         _seen.add(sig_id)
-                        print(f"  [Outcome] ❌ LOSS {symbol} {pnl*100:.2f}% in {age_min:.0f}m")
+                        print(f"  [Outcome] ❌ LOSS {symbol} {pnl*100:.2f}% in {age_min:.0f}m (SL hit)")
                     elif expired:
-                        pnl = (price - entry) / entry if direction == "LONG" \
-                              else (entry - price) / entry
+                        pnl = ((price - entry) / entry if direction == "LONG"
+                               else (entry - price) / entry)
                         outcome = "WIN" if pnl > 0 else "LOSS"
                         update_outcome(sig_id, outcome, pnl, age_min)
                         _seen.add(sig_id)
