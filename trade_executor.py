@@ -67,7 +67,7 @@ MARGIN_MODE        = "crossed"
 RISK_PCT           = 0.01             # 1% account per trade
 MAX_OPEN_POSITIONS = 5                # 5 positions max
 DAILY_LOSS_LIMIT   = 0.05             # 5% daily loss → halt
-MAX_LEVERAGE       = 20
+MAX_LEVERAGE       = 10   # hard cap — reversal strategy, not momentum
 
 # TP/SL multipliers
 SL_MULT            = 1.5
@@ -1160,13 +1160,35 @@ _TIERS = [
 ]
 
 def _calc_leverage(score: float, atr_pct: float) -> int:
-    if   score >= 8.5: base_lev = 15
-    elif score >= 7.0: base_lev = 12
-    elif score >= 5.5: base_lev =  8
-    else:              base_lev =  5
-    if   atr_pct >= 5.0: base_lev = max(3,  base_lev - 5)
-    elif atr_pct >= 3.0: base_lev = max(5,  base_lev - 3)
-    elif atr_pct < 1.0:  base_lev = min(base_lev + 2, MAX_LEVERAGE)
+    """
+    Leverage for a REVERSAL strategy — intentionally conservative.
+
+    Reversal trades are counter-trend by definition. High leverage on a
+    counter-trend setup means a small adverse continuation wipes the position
+    before the reversal plays out. The old logic rewarded low ATR with extra
+    leverage, producing 17x on BTC cascades — wrong for this strategy.
+
+    New logic: start low, scale modestly with score, REDUCE on low ATR
+    because tight ATR = tight SL = more likely to stop out on noise.
+
+    Score 9+  → 10x base (high conviction but still a counter-trend bet)
+    Score 7-9 → 8x base
+    Score 5-7 → 6x base
+    Score <5  → 4x base
+
+    ATR adjustment:
+    - atr >= 3%: very volatile, reduce 2x (wider swings = more risk)
+    - atr < 0.8%: tight/ranging, reduce 2x (tight SL = stop hunted easily)
+    - 0.8-3%: normal range, no adjustment
+    """
+    if   score >= 9.0: base_lev = 10
+    elif score >= 7.0: base_lev = 8
+    elif score >= 5.0: base_lev = 6
+    else:              base_lev = 4
+
+    if   atr_pct >= 3.0: base_lev = max(3, base_lev - 2)  # very volatile
+    elif atr_pct < 0.8:  base_lev = max(3, base_lev - 2)  # too tight, stop hunt risk
+
     return min(base_lev, MAX_LEVERAGE)
 
 
