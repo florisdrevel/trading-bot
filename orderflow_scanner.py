@@ -70,12 +70,18 @@ WICK_MIN_RATIO     = 0.3    # rejection wick must be ≥30% of total candle rang
 # ── Risk management ───────────────────────────────────────────────
 ATR_SL_MULT        = 1.5    # SL = 1.5x ATR from entry (adaptive, not fixed %)
 ATR_TP_MULT        = 3.0    # TP = 3.0x ATR from entry (2:1 R/R minimum)
+
+# Cascade fast-path settings
+CASCADE_SL_BUFFER  = 0.5    # SL placed 0.5x ATR beyond cascade extreme
+CASCADE_MIN_USD    = 75_000 # minimum cascade volume (same as detector)
+CASCADE_COOLDOWN_S = 300    # 5min cooldown per symbol for cascade entries
 SL_PCT_MAX         = 0.015  # cap SL at 1.5% regardless of ATR
 SL_PCT_MIN         = 0.005  # floor SL at 0.5% regardless of ATR
 TP_PCT             = 0.016  # used for outcome tracking only
 MAX_HOLD_M         = 120    # 2h max hold — reversal either works fast or not
 MAX_POS            = 3      # max 3 simultaneous positions (tighter than before)
 COOLDOWN_S         = 3600   # 60min cooldown per coin
+CASCADE_COOLDOWN_S = 1800   # 30min cooldown for cascade fast-path entries
 
 # ── ML ────────────────────────────────────────────────────────────
 ML_RETRAIN_EVERY   = 14400  # retrain every 4h once we have enough data
@@ -626,12 +632,9 @@ def _scan_liquidations_loop():
 
                 if cascade and alert_ready:
                     _liq_alerted[sym] = time.time()
+                    # Log to Railway only — no Telegram until trade executes
                     print(f"  [LIQ] 🚨 {sym}: {side_label} | "
                           f"{count} trades | ${signal_usd:,.0f} in 2min")
-                    tg(f"🚨 <b>Liquidation Cascade — {sym}</b>\n"
-                       f"{side_label}\n"
-                       f"{count} large trades | ${signal_usd:,.0f} in 2min\n"
-                       f"<i>Watching for reversal entry...</i>")
                 elif cascade and not alert_ready:
                     remaining = int(300 - (time.time() - last_alert))
                     if VERBOSE:
@@ -900,7 +903,8 @@ def retrain_ml(db_path, models_dir, mode):
 class Scanner:
     def __init__(self):
         init_db()
-        self.cooldowns    = {}
+        self.cooldowns          = {}  # normal signal cooldowns
+        self.cascade_cooldowns  = {}  # cascade fast-path cooldowns
         self.cycle        = 0
         self.last_train   = 0
         self.last_summary = 0
@@ -917,7 +921,12 @@ class Scanner:
             print(f"⚠️  Executor: {e}")
 
     def _cool(self, sym):
+        """True if symbol is in cooldown for the normal reversal path."""
         return time.time() - self.cooldowns.get(sym, 0) < COOLDOWN_S
+
+    def _cascade_cool(self, sym):
+        """True if symbol is in cooldown for the cascade fast-path."""
+        return time.time() - self.cascade_cooldowns.get(sym, 0) < CASCADE_COOLDOWN_S
 
     def _write_active(self, sym, direction):
         try:
@@ -927,6 +936,238 @@ class Scanner:
         except: pass
 
     # ── GATE PIPELINE ──────────────────────────────────────────────
+    def check_cascade(self, symbol: str):
+        """
+        CASCADE FAST-PATH — separate entry logic for liquidation cascade signals.
+
+        A liquidation cascade is evidence that a reversal IS happening, not
+        just that conditions are right for one. It bypasses gates that are
+        designed as timing/confirmation filters because the cascade itself
+        provides that confirmation.
+
+        Gates KEPT:
+          - News blackout (never trade into unpredictable news spikes)
+          - HTF directional bias (still need BEARISH for longs, BULLISH for shorts)
+            Extension requirement DROPPED — cascades happen at inflection points
+            not just at extreme extensions
+          - Funding rate (crowding context remains relevant)
+          - ML gate (when active, model should score cascades appropriately)
+
+        Gates BYPASSED:
+          - G1 OB imbalance (cascade fills = OB distorted during the event)
+          - G3 per-coin RSI (cascade IS the exhaustion event)
+          - G4 large trades (cascade detection already measures this)
+          - G6 volume spike (cascade volume already captured)
+          - G7 rejection wick (wick forms after entry window has passed)
+
+        SL: placed at cascade extreme (lowest low / highest high of the
+            cascade window) + ATR buffer — the actual structural invalidation.
+        TP: structure-based same as normal path.
+        Score: starts at 7.0 base (vs 5.0 normal) — cascade is already
+               high conviction before other factors.
+        """
+        try:
+            # Must have active cascade cached for this symbol
+            liq_data = _liq_cache.get(symbol, {})
+            if not liq_data.get("cascade", False):
+                return None
+
+            # Cascade cooldown — 30min between cascade entries per symbol
+            last_cascade = self.cascade_cooldowns.get(symbol, 0)
+            if time.time() - last_cascade < CASCADE_COOLDOWN_S:
+                return None
+
+            # Determine direction from cascade type
+            if MODE == "LONG":
+                # Sell cascade (short liqs) → go LONG
+                if not liq_data.get("sell_cascade", False):
+                    return None
+                direction  = "LONG"
+                cascade_usd= liq_data.get("sell_vol_2m", 0)
+                cascade_n  = liq_data.get("sell_count_2m", 0)
+            else:
+                # Buy cascade (long liqs) → go SHORT
+                if not liq_data.get("buy_cascade", False):
+                    return None
+                direction  = "SHORT"
+                cascade_usd= liq_data.get("buy_vol_2m", 0)
+                cascade_n  = liq_data.get("buy_count_2m", 0)
+
+            print(f"  [{symbol}] 🚨 CASCADE fast-path: {direction} "
+                  f"| {cascade_n} trades ${cascade_usd:,.0f}")
+
+            # ── News blackout (always enforced) ──────────────────
+            blocked, reason = is_news_blackout()
+            if blocked:
+                print(f"  [{symbol}] ❌ CASCADE blocked: news {reason}")
+                return None
+
+            # ── HTF directional check (no extension required) ────
+            # Cascade entries allowed when HTF is directionally aligned
+            # even if price isn't yet extended ≥1.5% from EMA20.
+            # NEUTRAL HTF = no clear trend = too risky even for a cascade.
+            htf  = get_htf_bias()
+            bias = htf["bias"]
+            rsi  = htf["rsi"]
+
+            if bias == "NEUTRAL":
+                print(f"  [{symbol}] ❌ CASCADE blocked: HTF neutral — "
+                      f"no direction to fade into")
+                return None
+            if direction == "LONG" and bias != "BEARISH":
+                print(f"  [{symbol}] ❌ CASCADE blocked: HTF {bias} — "
+                      f"LONG cascade needs BEARISH bias")
+                return None
+            if direction == "SHORT" and bias != "BULLISH":
+                print(f"  [{symbol}] ❌ CASCADE blocked: HTF {bias} — "
+                      f"SHORT cascade needs BULLISH bias")
+                return None
+            print(f"  [{symbol}] ✅ CASCADE HTF: {bias} RSI:{rsi:.0f} "
+                  f"(extension not required)")
+
+            # ── Funding rate ─────────────────────────────────────
+            funding = get_funding(symbol)
+            if direction == "LONG" and funding > FUNDING_MAX_LONG:
+                print(f"  [{symbol}] ❌ CASCADE blocked: funding "
+                      f"{funding:.5f} > {FUNDING_MAX_LONG}")
+                return None
+            if direction == "SHORT" and funding < FUNDING_MIN_SHORT:
+                print(f"  [{symbol}] ❌ CASCADE blocked: funding "
+                      f"{funding:.5f} < {FUNDING_MIN_SHORT}")
+                return None
+            print(f"  [{symbol}] ✅ CASCADE funding: {funding:.5f}")
+
+            # ── Get OHLCV data for price, ATR, sweep ─────────────
+            coin_data = get_ohlcv_analysis(symbol, "15m", limit=60)
+            if not coin_data:
+                print(f"  [{symbol}] ❌ CASCADE: OHLCV fetch failed")
+                return None
+
+            atr   = coin_data["atr"]
+            price = coin_data["close"]
+            if price <= 0:
+                try:
+                    tick  = _ex.fetch_ticker(_sym(symbol))
+                    price = float(tick.get("last", 0) or 0)
+                except: pass
+            if price <= 0:
+                return None
+
+            # ── SL: placed at cascade extreme + ATR buffer ───────
+            # The cascade extreme (lowest price during the forced selling /
+            # highest price during the forced buying) is the structural
+            # invalidation level — if price returns there, reversal failed.
+            highs  = coin_data.get("highs", [])
+            lows   = coin_data.get("lows",  [])
+
+            # Cascade window: look at last 3 candles (covers ~45min)
+            cascade_window = 3
+            if direction == "LONG" and len(lows) >= cascade_window:
+                cascade_extreme = min(lows[-cascade_window:])
+                sl = cascade_extreme - atr * 0.5
+            elif direction == "SHORT" and len(highs) >= cascade_window:
+                cascade_extreme = max(highs[-cascade_window:])
+                sl = cascade_extreme + atr * 0.5
+            else:
+                # Fallback to ATR-based SL
+                sl = price * (1 - ATR_SL_MULT * atr / price) if direction == "LONG"                      else price * (1 + ATR_SL_MULT * atr / price)
+
+            sl_pct = abs(price - sl) / price
+            sl_pct = max(SL_PCT_MIN, min(SL_PCT_MAX, sl_pct))
+            sl     = price * (1 - sl_pct) if direction == "LONG"                      else price * (1 + sl_pct)
+
+            # ── TP: structure-based ───────────────────────────────
+            tp     = get_structure_tp(direction, coin_data, price, atr)
+            tp_pct = abs(tp - price) / price
+
+            # Minimum 2:1 R/R — if structure TP is too close, skip
+            if tp_pct < sl_pct * 2.0:
+                print(f"  [{symbol}] ❌ CASCADE: R/R {tp_pct/sl_pct:.1f}x "
+                      f"< 2.0x — structure TP too close, skipping")
+                return None
+
+            # ── Sweep detection (informational) ──────────────────
+            swept, sweep_level, sweep_reason = check_sweep(direction, coin_data)
+            if swept:
+                print(f"  [{symbol}] 🎯 CASCADE + SWEEP: {sweep_reason}")
+
+            # ── ML gate (when active) ─────────────────────────────
+            now_h  = datetime.now(timezone.utc).hour
+            regime = get_btc_regime()
+            features = {
+                "ob_ratio":          get_ob(symbol),
+                "large_trade_count": cascade_n,
+                "large_trade_vol":   cascade_usd,
+                "funding":           funding,
+                "htf_rsi":           rsi,
+                "htf_dist_ema":      htf["dist_pct"],
+                "coin_rsi_15m":      coin_data.get("rsi", 50.0),
+                "vol_spike_ratio":   coin_data.get("vol_spike", 1.0),
+                "wick_ratio":        (coin_data.get("lower_wick_ratio", 0)
+                                      if direction == "LONG"
+                                      else coin_data.get("upper_wick_ratio", 0)),
+                "atr_pct":           coin_data.get("atr_pct", 0.01),
+                "hour_utc":          now_h,
+                "is_liq_cascade":    1.0,
+                "btc_regime":        float(regime["val"]),
+                "sweep_found":       1.0 if swept else 0.0,
+            }
+
+            prob  = ml_score(direction, features)
+            ml_n  = count_completed()
+
+            if ml_n >= ML_MIN_SAMPLES and (_long_model or _short_model):
+                # Slightly lower threshold for cascades — high prior probability
+                threshold = 0.48
+                if prob < threshold:
+                    print(f"  [{symbol}] ❌ CASCADE ML {prob:.3f} < {threshold}")
+                    return None
+
+            # ── Score (starts at 7.0 — cascade already high conviction) ──
+            score = 7.0  # base higher than normal (5.0)
+            score += 1.5  # cascade bonus (same as _compute_score)
+            if swept:         score += 1.0
+            if cascade_usd >= 200_000: score += 0.5  # very large cascade
+            if cascade_n >= 8:         score += 0.3
+            score = min(round(score, 1), 10.0)
+
+            # ── Log signal ────────────────────────────────────────
+            db_row = {
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "symbol": symbol, "direction": direction,
+                "entry": price, "sl": sl, "tp": tp,
+                "atr": round(atr, 6),
+                **{k: round(float(v), 6) for k, v in features.items()},
+                "ml_prob": round(prob, 4), "score": round(score, 2),
+                "outcome": None, "pnl_pct": None, "hold_min": None,
+            }
+            log_signal(db_row)
+
+            print(f"  [{symbol}] 🚨 CASCADE ALL CHECKS PASSED 🔥 "
+                  f"score={score} sl={sl_pct*100:.2f}% tp={tp_pct*100:.2f}%")
+
+            return {
+                "symbol": symbol, "direction": direction,
+                "entry": price, "sl": sl, "tp": tp,
+                "atr": atr, "sl_pct": sl_pct, "tp_pct": tp_pct,
+                "ob_ratio": round(features["ob_ratio"], 2),
+                "large_trades": cascade_n,
+                "coin_rsi": coin_data.get("rsi", 50.0),
+                "htf_rsi": rsi,
+                "vol_spike": coin_data.get("vol_spike", 1.0),
+                "wick": features["wick_ratio"],
+                "funding": round(funding, 5), "ml_prob": round(prob, 3),
+                "score": round(score, 2), "is_liq": True,
+                "swept": swept, "sweep_level": round(sweep_level, 4),
+                "signal_type": "CASCADE",
+                "cascade_usd": cascade_usd, "cascade_n": cascade_n,
+            }
+
+        except Exception as e:
+            print(f"  [{symbol}] cascade check error: {e}")
+            import traceback; traceback.print_exc()
+            return None
+
     def check(self, symbol: str):
         try:
             # ── G1: Order book imbalance ──────────────────────────
@@ -1202,11 +1443,17 @@ class Scanner:
         self.cooldowns[sig["symbol"]] = time.time()
         self._write_active(sig["symbol"], sig["direction"])
 
-        liq   = " 🚨 LIQ CASCADE" if sig.get("is_liq") else ""
         sweep = " 🎯 SWEEP" if sig.get("swept") else ""
         rr    = round(sig["tp_pct"] / sig["sl_pct"], 1) if sig["sl_pct"] > 0 else 2.0
+        if sig.get("is_cascade_entry"):
+            header = f"{BOT_NAME} 🚨 <b>CASCADE ENTRY {sig['direction']} — {sig['symbol']}</b>{sweep}"
+            extra  = (f"\nCascade: {sig['cascade_n']} trades "
+                      f"${sig['cascade_vol']:,.0f} | Fast-path entry\n")
+        else:
+            header = f"{BOT_NAME} <b>REVERSAL {sig['direction']} — {sig['symbol']}</b>{sweep}"
+            extra  = "\n"
 
-        tg(f"{BOT_NAME} <b>REVERSAL {sig['direction']} — {sig['symbol']}</b>{sweep}{liq}\n\n"
+        tg(f"{header}\n{extra}"
            f"Entry  <b>${sig['entry']:.6g}</b>\n"
            f"🛑 SL   ${sig['sl']:.6g}  (-{sig['sl_pct']*100:.2f}%)\n"
            f"🎯 TP   ${sig['tp']:.6g}  (+{sig['tp_pct']*100:.2f}%)  R/R {rr}x\n\n"
@@ -1462,10 +1709,29 @@ class Scanner:
                                         args=(DB_PATH, MODELS_DIR, MODE),
                                         daemon=True).start()
 
-                # Scan all coins
+                # Scan all coins — two paths run per symbol:
+                # 1. Normal reversal path (check) — all 8 gates
+                # 2. Cascade fast-path (check_cascade) — 3 gates, fires on liq events
+                # Both paths share cooldown — a cascade entry blocks normal entry
+                # on the same symbol for the cascade cooldown period.
                 found = 0
                 for sym in COINS:
-                    if self._cool(sym): continue
+                    # ── Cascade fast-path (checked first — highest priority) ──
+                    if not self._cool(sym):
+                        cascade_sig = self.check_cascade(sym)
+                        if cascade_sig:
+                            self._fire(cascade_sig)
+                            # Set both cooldowns so normal path doesn't re-enter
+                            self.cooldowns[sym]         = time.time()
+                            self.cascade_cooldowns[sym] = time.time()
+                            found += 1
+                            time.sleep(0.4)
+                            continue  # skip normal check this cycle
+
+                    # ── Normal reversal path ─────────────────────────────────
+                    if self._cool(sym):
+                        time.sleep(0.1)
+                        continue
                     sig = self.check(sym)
                     if sig:
                         self._fire(sig)
