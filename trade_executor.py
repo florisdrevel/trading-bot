@@ -707,8 +707,10 @@ class TradeExecutor:
             # Step 1: Set leverage and margin mode
             hold_side = "long" if direction == "LONG" else "short"
             self.client.set_margin_mode(symbol)
-            self.client.set_leverage(symbol, leverage, hold_side)
-            time.sleep(0.3)
+            # Try setting leverage twice — Bitget sometimes ignores first call
+            for _lev_attempt in range(2):
+                self.client.set_leverage(symbol, leverage, hold_side)
+                time.sleep(0.3)
 
             # Step 2: Market entry — fire immediately
             # Orderflow signals are momentum-based: the edge is in acting on confirmed
@@ -724,7 +726,7 @@ class TradeExecutor:
             actual_price = self._get_fill_price(symbol, order_id) or entry
             print(f"  [EX] Market entry filled at {actual_price}")
 
-            # Read actual leverage from position
+            # Read actual leverage from position — verify Bitget honoured our setting
             try:
                 time.sleep(0.5)
                 pos_info = self.client.get_position(symbol)
@@ -734,6 +736,15 @@ class TradeExecutor:
                     pos_lev = int(float(str(raw_lev)))
                     if pos_lev > 0 and pos_lev != leverage:
                         print(f"  [EX] Leverage: requested {leverage}x, Bitget opened at {pos_lev}x")
+                        if pos_lev > MAX_LEVERAGE:
+                            # Bitget ignored our setting and opened at dangerous leverage
+                            # Close immediately rather than trade at unintended risk
+                            print(f"  [EX] ⚠️ Leverage {pos_lev}x exceeds MAX {MAX_LEVERAGE}x — closing position")
+                            self.client.close_position(symbol, hold_side)
+                            tg(f"⚠️ <b>Trade aborted — {symbol}</b>\n"
+                               f"Bitget set {pos_lev}x instead of {leverage}x\n"
+                               f"Position closed to protect risk limits.")
+                            return False
                         leverage = pos_lev
             except Exception as _lev_e:
                 print(f"  [EX] Leverage readback error: {_lev_e}")
