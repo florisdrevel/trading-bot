@@ -495,7 +495,11 @@ class TradeExecutor:
         self._monitor_thread.start()
 
     def _sync_from_bitget(self):
-        """On startup, rebuild active_trades from actual Bitget open positions."""
+        """On startup, rebuild active_trades from actual Bitget open positions.
+        Only recovers positions that match this bot's direction (LONG or SHORT).
+        Both bots share one account — without this filter the LONG bot would
+        adopt the SHORT bot's positions and close them erroneously.
+        """
         if not BITGET_API_KEY:
             return
         try:
@@ -508,6 +512,14 @@ class TradeExecutor:
                 direction = "LONG" if hold_side == "long" else "SHORT"
                 size      = float(p.get("total", 0))
                 entry     = float(p.get("averageOpenPrice") or p.get("openPriceAvg") or 0)
+
+                # Only recover positions that belong to THIS bot's direction.
+                # The other bot manages its own positions independently.
+                if direction != _BOT_MODE:
+                    print(f"  [SYNC] Skipping {sym_norm} {direction} "
+                          f"— belongs to {direction} bot, not {_BOT_MODE} bot")
+                    continue
+
                 if size > 0 and sym_norm not in self.active_trades:
                     rec_sl, rec_tp1, rec_tp2 = 0.0, 0.0, 0.0
                     try:
@@ -1028,15 +1040,9 @@ class TradeExecutor:
         elif hold_hours >= 47: outcome = "TIMEOUT"
         else:                  outcome = "LOSS"
 
-        try:
-            from ml_data_store import update_outcome_by_symbol
-            update_outcome_by_symbol(
-                trade.symbol, trade.direction,
-                outcome, r_multiple, hold_hours,
-                exit_price=equity_now)
-            print(f"  [ML] Outcome recorded: {trade.symbol} {outcome} {r_multiple:.2f}R")
-        except Exception as _ml_e:
-            print(f"  [ML] Outcome record error: {_ml_e}")
+        # ML outcome recording is handled by the scanner's outcome tracker thread.
+        # It polls the signals DB and marks WIN/LOSS independently.
+        print(f"  [ML] Trade closed: {trade.symbol} {outcome} {r_multiple:.2f}R")
 
         tg(self._fmt_close(trade, equity_now, total_pnl))
         with self._lock:
