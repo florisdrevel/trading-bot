@@ -1066,8 +1066,25 @@ class Scanner:
                 print(f"  [{symbol}] ❌ CASCADE blocked: HTF {bias} — "
                       f"SHORT cascade needs BULLISH bias")
                 return None
+
+            # RSI bounds — cascade still requires meaningful exhaustion.
+            # Without this, cascades fire at RSI 61 (just trending, not overbought).
+            # SHORT cascade: RSI must be ≥70 (genuinely overbought, not just bullish)
+            # LONG cascade:  RSI must be ≤30 (genuinely oversold, not just bearish)
+            # These are looser than the normal path (65/35) to allow cascade
+            # entries slightly earlier, but still require real exhaustion.
+            CASCADE_RSI_OB = 70.0
+            CASCADE_RSI_OS = 30.0
+            if direction == "SHORT" and rsi < CASCADE_RSI_OB:
+                print(f"  [{symbol}] ❌ CASCADE blocked: RSI {rsi:.0f} < {CASCADE_RSI_OB:.0f} "
+                      f"— not overbought enough for cascade short")
+                return None
+            if direction == "LONG" and rsi > CASCADE_RSI_OS:
+                print(f"  [{symbol}] ❌ CASCADE blocked: RSI {rsi:.0f} > {CASCADE_RSI_OS:.0f} "
+                      f"— not oversold enough for cascade long")
+                return None
             print(f"  [{symbol}] ✅ CASCADE HTF: {bias} RSI:{rsi:.0f} "
-                  f"(extension not required)")
+                  f"(extension not required, RSI confirms exhaustion)")
 
             # ── Funding rate ─────────────────────────────────────
             funding = get_funding(symbol)
