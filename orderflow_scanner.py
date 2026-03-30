@@ -471,7 +471,8 @@ def check_sweep(direction: str, coin_data: dict) -> tuple:
 
 
 def get_structure_tp(direction: str, coin_data: dict,
-                     entry: float, atr: float) -> float:
+                     entry: float, atr: float,
+                     actual_sl: float = None) -> float:
     """
     Find the next opposing swing level as take-profit target.
 
@@ -480,7 +481,8 @@ def get_structure_tp(direction: str, coin_data: dict,
     swing low for shorts (where long stops cluster).
 
     Rules:
-    - TP must give at least 2:1 R/R vs the ATR-based SL
+    - TP must give at least 2:1 R/R vs the ACTUAL SL distance
+      (uses actual_sl if provided, otherwise estimates from ATR)
     - TP must be within 8x ATR (realistic target, not pie in the sky)
     - Falls back to ATR-based TP if no valid swing exists
 
@@ -491,8 +493,13 @@ def get_structure_tp(direction: str, coin_data: dict,
         coin_data.get("lows",   []),
         coin_data.get("closes", []),
     )
-    sl_dist = atr * ATR_SL_MULT
-    min_tp_dist = sl_dist * 2.0    # minimum 2:1 R/R
+    # Use actual SL distance if provided — prevents R/R mismatch when
+    # ATR-based estimate differs from clamped actual SL
+    if actual_sl is not None and actual_sl > 0:
+        sl_dist = abs(entry - actual_sl)
+    else:
+        sl_dist = atr * ATR_SL_MULT
+    min_tp_dist = sl_dist * 2.0    # minimum 2:1 R/R vs actual SL
     max_tp_dist = atr * 8.0        # maximum realistic target
 
     if direction == "LONG":
@@ -1077,7 +1084,7 @@ class Scanner:
             sl     = price * (1 - sl_pct) if direction == "LONG"                      else price * (1 + sl_pct)
 
             # ── TP: structure-based ───────────────────────────────
-            tp     = get_structure_tp(direction, coin_data, price, atr)
+            tp     = get_structure_tp(direction, coin_data, price, atr, actual_sl=sl)
             tp_pct = abs(tp - price) / price
 
             # Minimum 2:1 R/R — if structure TP is too close, skip
@@ -1334,7 +1341,7 @@ class Scanner:
                 sl     = price * (1 - sl_pct) if direction == "LONG"                          else price * (1 + sl_pct)
 
             # TP placement — structure-aware
-            tp     = get_structure_tp(direction, coin_data, price, atr)
+            tp     = get_structure_tp(direction, coin_data, price, atr, actual_sl=sl)
             tp_pct = abs(tp - price) / price
 
             # ── ML gate ───────────────────────────────────────────
@@ -1519,15 +1526,22 @@ class Scanner:
                 try:
                     if self.executor and self.executor.client:
                         live_positions = self.executor.client.get_positions()
-                        _open_on_ex = {
-                            p.get("symbol","").replace("USDT","") + "USDT"
-                            for p in live_positions
-                            if float(p.get("total", 0)) > 0
-                        }
+                        # Track as "symbol:direction" — direction-specific so LONG bot
+                        # won't treat a SHORT bot's ETH position as its own open trade
+                        _open_on_ex = set()
+                        for p in live_positions:
+                            if float(p.get("total", 0)) > 0:
+                                sym_key = p.get("symbol","").replace("USDT","") + "USDT"
+                                side    = p.get("holdSide","").upper()
+                                dir_key = "LONG" if side == "LONG" else "SHORT"
+                                _open_on_ex.add(f"{sym_key}:{dir_key}")
+                        self._last_pos_fetch_ok = True  # fetch succeeded
                     else:
                         _open_on_ex = set()
+                        self._last_pos_fetch_ok = False
                 except Exception as _ex_e:
-                    _open_on_ex = set()  # if fetch fails, fall through to price check
+                    _open_on_ex = set()
+                    self._last_pos_fetch_ok = False  # fetch failed — skip position check
 
                 conn      = sqlite3.connect(DB_PATH)
                 open_sigs = conn.execute(
@@ -1555,13 +1569,23 @@ class Scanner:
                         continue
 
                     # ── Primary: position closed on Bitget ────────────────
-                    # Trade is old enough to have been real (>5 min) AND
-                    # symbol is no longer in Bitget open positions
-                    position_closed = (age_min >= 5 and
-                                       symbol not in _open_on_ex and
-                                       len(_open_on_ex) >= 0)  # only if fetch succeeded
+                    # Guards:
+                    # 1. Signal must be recent (< 24h) — old orphaned signals
+                    #    from previous sessions resolve via expiry, not position check
+                    # 2. _open_on_ex must have been fetched successfully (len > 0 OR
+                    #    we explicitly know exchange has no positions). If the fetch
+                    #    failed and returned empty set, we skip this check entirely
+                    #    to avoid false closes on API errors.
+                    # 3. age_min >= 10 — give the position time to appear on exchange
+                    pos_key = f"{symbol}:{direction}"
+                    fetch_succeeded = hasattr(self, '_last_pos_fetch_ok') and self._last_pos_fetch_ok
+                    recent_signal   = age_min < 1440  # only signals from last 24h
+                    position_closed = (fetch_succeeded and
+                                       recent_signal and
+                                       age_min >= 10 and
+                                       pos_key not in _open_on_ex)
 
-                    if position_closed and _open_on_ex is not None:
+                    if position_closed:
                         pnl = ((price - entry) / entry if direction == "LONG"
                                else (entry - price) / entry)
                         outcome = "WIN" if pnl > 0 else "LOSS"
