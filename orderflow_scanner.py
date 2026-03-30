@@ -83,6 +83,14 @@ MAX_POS            = 3      # max 3 simultaneous positions (tighter than before)
 COOLDOWN_S         = 3600   # 60min cooldown per coin
 CASCADE_COOLDOWN_S = 1800   # 30min cooldown for cascade fast-path entries
 
+# ── Cascade fast-path toggle ─────────────────────────────────────
+# Set CASCADE_ENABLED=false in Railway env vars to disable entirely.
+# Recommended: disable until ML hits 100 trades and retrains.
+# The normal 8-gate reversal path fires quality signals independently.
+# When disabled, cascade detection still runs in background (logged)
+# but no trades are executed from it.
+CASCADE_ENABLED    = os.getenv("CASCADE_ENABLED", "true").lower() == "true"
+
 # ── ML ────────────────────────────────────────────────────────────
 ML_RETRAIN_EVERY   = 14400  # retrain every 4h once we have enough data
 ML_MIN_SAMPLES     = 100
@@ -1777,11 +1785,12 @@ class Scanner:
             ml_status = f"⏳ Warming ({ml_n}/{ML_MIN_SAMPLES})"
         gate_chain = ("OB → HTF → CoinRSI → LT → Funding → Vol → Wick → "
                       + ("ML ✅" if ml_n >= ML_MIN_SAMPLES else "ML ⏳"))
+        cascade_status = "✅ ON" if CASCADE_ENABLED else "⛔ OFF"
         tg(f"{BOT_NAME} <b>Live</b>\n\n"
            f"💰 Wallet: <b>{bal}</b>\n"
            f"HTF: {htf['bias']} | RSI: {htf['rsi']:.0f} | "
            f"Ext: {htf['dist_pct']*100:+.2f}%\n"
-           f"ML: {ml_status}\n"
+           f"ML: {ml_status} | Cascade: {cascade_status}\n"
            f"Gates: {gate_chain}")
 
         while True:
@@ -1811,7 +1820,7 @@ class Scanner:
                 found = 0
                 for sym in COINS:
                     # ── Cascade fast-path (checked first — highest priority) ──
-                    if not self._cool(sym):
+                    if CASCADE_ENABLED and not self._cool(sym):
                         cascade_sig = self.check_cascade(sym)
                         if cascade_sig:
                             self._fire(cascade_sig)
@@ -1838,7 +1847,9 @@ class Scanner:
                             if (_long_model and ml_n >= ML_MIN_SAMPLES)
                             else f"Warming ({ml_n}/{ML_MIN_SAMPLES})")
                     htf  = get_htf_bias()
-                    print(f"[Cycle #{self.cycle}] Signals: {found} | ML: {ml_s} | "
+                    casc = "⚡ON" if CASCADE_ENABLED else "⛔OFF"
+                    print(f"[Cycle #{self.cycle}] Signals: {found} | "
+                          f"ML: {ml_s} | Cascade: {casc} | "
                           f"HTF: {htf['bias']} RSI:{htf['rsi']:.0f}")
 
                 time.sleep(10)
