@@ -195,11 +195,12 @@ except Exception:
 # ══════════════════════════════════════════════════════════════════
 def init_db():
     conn = sqlite3.connect(DB_PATH)
+    # Create table with full v3.0 schema
     conn.execute(f"""CREATE TABLE IF NOT EXISTS signals (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ts TEXT, symbol TEXT, direction TEXT,
         entry REAL, sl REAL, tp REAL, atr REAL,
-        {', '.join(f'{f} REAL' for f in ML_FEATURES)},
+        {', '.join(f"{f} REAL" for f in ML_FEATURES)},
         ml_prob REAL, score REAL,
         outcome TEXT, pnl_pct REAL, hold_min REAL
     )""")
@@ -207,6 +208,17 @@ def init_db():
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ts TEXT, auc REAL, win_rate REAL, n_trades INTEGER, features TEXT
     )""")
+    # ── Migration: add any missing columns to existing table ──────
+    # Needed when upgrading from v2.x DB which lacks v3.0 columns.
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(signals)")}
+    new_cols  = ["atr"] + ML_FEATURES + ["score"]
+    for col in new_cols:
+        if col not in existing:
+            try:
+                conn.execute(f"ALTER TABLE signals ADD COLUMN {col} REAL DEFAULT 0")
+                print(f"  [DB] Migrated: added column '{col}' to signals table")
+            except Exception as _e:
+                pass  # column may already exist in some edge cases
     conn.commit(); conn.close()
 
 def log_signal(data: dict):
@@ -932,8 +944,33 @@ class Scanner:
         return time.time() - self.cooldowns.get(sym, 0) < COOLDOWN_S
 
     def _cascade_cool(self, sym):
-        """True if symbol is in cooldown for the cascade fast-path."""
-        return time.time() - self.cascade_cooldowns.get(sym, 0) < CASCADE_COOLDOWN_S
+        """
+        True if symbol is in cooldown for the cascade fast-path.
+        Uses a file-based cooldown so restarts don't reset it.
+        Prevents re-entering a cascade trade immediately after a restart.
+        """
+        # Check in-memory first (fast)
+        if time.time() - self.cascade_cooldowns.get(sym, 0) < CASCADE_COOLDOWN_S:
+            return True
+        # Check file-based cooldown (survives restarts)
+        try:
+            path = os.path.join(_DATA_DIR, f"cascade_cd_{sym}.json")
+            if os.path.exists(path):
+                with open(path) as f:
+                    data = json.load(f)
+                if time.time() - data.get("ts", 0) < CASCADE_COOLDOWN_S:
+                    return True
+        except: pass
+        return False
+
+    def _set_cascade_cooldown(self, sym):
+        """Set both in-memory and file-based cascade cooldown."""
+        self.cascade_cooldowns[sym] = time.time()
+        try:
+            path = os.path.join(_DATA_DIR, f"cascade_cd_{sym}.json")
+            with open(path, "w") as f:
+                json.dump({"ts": time.time(), "sym": sym}, f)
+        except: pass
 
     def _write_active(self, sym, direction):
         try:
@@ -1150,6 +1187,9 @@ class Scanner:
             }
             log_signal(db_row)
 
+            # Set cooldown immediately — before _fire() — so even if
+            # execution fails the cascade doesn't immediately re-trigger
+            self._set_cascade_cooldown(symbol)
             print(f"  [{symbol}] 🚨 CASCADE ALL CHECKS PASSED 🔥 "
                   f"score={score} sl={sl_pct*100:.2f}% tp={tp_pct*100:.2f}%")
 
@@ -1747,7 +1787,7 @@ class Scanner:
                             self._fire(cascade_sig)
                             # Set both cooldowns so normal path doesn't re-enter
                             self.cooldowns[sym]         = time.time()
-                            self.cascade_cooldowns[sym] = time.time()
+                            self._set_cascade_cooldown(sym)
                             found += 1
                             time.sleep(0.4)
                             continue  # skip normal check this cycle
