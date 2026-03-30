@@ -96,6 +96,7 @@ ML_FEATURES = [
     "hour_utc",         # hour of day (session context)
     "is_liq_cascade",   # 1 if liquidation cascade detected
     "btc_regime",       # 1=BULL, 0=BEAR (macro context)
+    "sweep_found",      # 1 if swing level sweep detected (SMOG)
 ]
 
 _DATA_DIR  = os.getenv("DATA_DIR", "/app/data" if os.path.isdir("/app/data") else "/tmp")
@@ -328,83 +329,318 @@ def get_ohlcv_analysis(symbol: str, timeframe: str = "15m", limit: int = 60) -> 
             upper_wick_ratio = lower_wick_ratio = 0.0
 
         return {
-            "rsi": round(rsi, 1),
-            "atr": round(atr, 6),
-            "atr_pct": round(atr_pct, 5),
-            "vol_spike": round(vol_spike, 2),
+            "rsi":              round(rsi, 1),
+            "atr":              round(atr, 6),
+            "atr_pct":          round(atr_pct, 5),
+            "vol_spike":        round(vol_spike, 2),
             "upper_wick_ratio": round(upper_wick_ratio, 3),
             "lower_wick_ratio": round(lower_wick_ratio, 3),
-            "close": closes[-1],
+            "close":            closes[-1],
+            # Raw arrays for swing detection — no extra API call needed
+            "highs":  highs,
+            "lows":   lows,
+            "closes": closes,
         }
     except Exception as e:
         if VERBOSE: print(f"  [OHLCV err] {symbol} {timeframe}: {e}")
         return {}
 
+# ══════════════════════════════════════════════════════════════════
+#  SWING DETECTION (SMOG-inspired)
+# ══════════════════════════════════════════════════════════════════
+def find_swing_levels(highs: list, lows: list, closes: list,
+                      lookback: int = 24) -> dict:
+    """
+    Find the most recent significant swing high and swing low
+    within the last `lookback` candles of the 15m chart.
+
+    A swing high: candle whose high is higher than the N candles
+    before AND after it (pivot point). N=3 balances sensitivity vs noise.
+    A swing low: same logic inverted.
+
+    Returns the most recent swing high and swing low prices,
+    plus how many candles ago they occurred.
+    """
+    N = 3  # pivot strength — candles on each side
+    n = len(highs)
+    if n < lookback + N * 2:
+        return {"swing_high": None, "swing_low": None,
+                "high_bars_ago": None, "low_bars_ago": None}
+
+    # Search within lookback window, from most recent backward
+    swing_high = None; high_bars_ago = None
+    swing_low  = None; low_bars_ago  = None
+
+    # Exclude the very last candle (still forming) — use [-2] as most recent closed
+    search_range = range(n - 2, max(n - lookback - 2, N), -1)
+
+    for i in search_range:
+        if i < N or i >= n - N:
+            continue
+
+        # Pivot high: higher than N candles on each side
+        if (swing_high is None and
+                highs[i] == max(highs[i-N:i+N+1])):
+            swing_high    = highs[i]
+            high_bars_ago = (n - 1) - i  # how many bars ago
+
+        # Pivot low: lower than N candles on each side
+        if (swing_low is None and
+                lows[i] == min(lows[i-N:i+N+1])):
+            swing_low    = lows[i]
+            low_bars_ago = (n - 1) - i
+
+        if swing_high is not None and swing_low is not None:
+            break
+
+    return {
+        "swing_high":    swing_high,
+        "swing_low":     swing_low,
+        "high_bars_ago": high_bars_ago,
+        "low_bars_ago":  low_bars_ago,
+    }
+
+
+def check_sweep(direction: str, coin_data: dict) -> tuple:
+    """
+    Detect a liquidity sweep of the most recent swing level.
+
+    SMOG Sweep definition:
+      SHORT setup: current candle's HIGH broke above the recent swing high
+                   but CLOSED back below it (wick above, close below)
+      LONG setup:  current candle's LOW broke below the recent swing low
+                   but CLOSED back above it (wick below, close above)
+
+    This is the "liquidity grab" — stops above/below structure got hunted,
+    trapping breakout traders, before the real move reverses.
+
+    Returns (swept: bool, sweep_level: float, reason: str)
+    """
+    highs  = coin_data.get("highs", [])
+    lows   = coin_data.get("lows",  [])
+    closes = coin_data.get("closes",[])
+
+    if len(highs) < 10:
+        return False, 0.0, "insufficient data"
+
+    swings = find_swing_levels(highs, lows, closes)
+
+    if direction == "SHORT":
+        swing_level = swings["swing_high"]
+        bars_ago    = swings["high_bars_ago"]
+        if swing_level is None:
+            return False, 0.0, "no swing high found"
+
+        # Current candle: last closed candle is [-2] ([-1] still forming)
+        current_high  = highs[-2]
+        current_close = closes[-2]
+
+        swept = current_high > swing_level and current_close < swing_level
+        if swept:
+            reason = (f"swept swing high ${swing_level:.4g} "
+                      f"({bars_ago}bars ago) — wick above, closed below")
+        else:
+            reason = (f"no sweep: high ${current_high:.4g} vs "
+                      f"swing ${swing_level:.4g} | close ${current_close:.4g}")
+        return swept, swing_level, reason
+
+    else:  # LONG
+        swing_level = swings["swing_low"]
+        bars_ago    = swings["low_bars_ago"]
+        if swing_level is None:
+            return False, 0.0, "no swing low found"
+
+        current_low   = lows[-2]
+        current_close = closes[-2]
+
+        swept = current_low < swing_level and current_close > swing_level
+        if swept:
+            reason = (f"swept swing low ${swing_level:.4g} "
+                      f"({bars_ago}bars ago) — wick below, closed above")
+        else:
+            reason = (f"no sweep: low ${current_low:.4g} vs "
+                      f"swing ${swing_level:.4g} | close ${current_close:.4g}")
+        return swept, swing_level, reason
+
+
+def get_structure_tp(direction: str, coin_data: dict,
+                     entry: float, atr: float) -> float:
+    """
+    Find the next opposing swing level as take-profit target.
+
+    SMOG targets the "liquidity on the opposite side" — the previous
+    swing high for longs (where short stops cluster), the previous
+    swing low for shorts (where long stops cluster).
+
+    Rules:
+    - TP must give at least 2:1 R/R vs the ATR-based SL
+    - TP must be within 8x ATR (realistic target, not pie in the sky)
+    - Falls back to ATR-based TP if no valid swing exists
+
+    Returns the TP price.
+    """
+    swings = find_swing_levels(
+        coin_data.get("highs",  []),
+        coin_data.get("lows",   []),
+        coin_data.get("closes", []),
+    )
+    sl_dist = atr * ATR_SL_MULT
+    min_tp_dist = sl_dist * 2.0    # minimum 2:1 R/R
+    max_tp_dist = atr * 8.0        # maximum realistic target
+
+    if direction == "LONG":
+        target = swings["swing_high"]
+        if target and target > entry:
+            dist = target - entry
+            if min_tp_dist <= dist <= max_tp_dist:
+                return target
+    else:  # SHORT
+        target = swings["swing_low"]
+        if target and target < entry:
+            dist = entry - target
+            if min_tp_dist <= dist <= max_tp_dist:
+                return target
+
+    # Fallback to ATR-based TP
+    tp_pct = max(SL_PCT_MIN * 2.0, (atr * ATR_TP_MULT) / entry)
+    return entry * (1 + tp_pct) if direction == "LONG" else entry * (1 - tp_pct)
+
+
 def get_liquidation_cascade(symbol: str) -> bool:
     """
-    Detect liquidation cascades via Bitget's liquidation order endpoint.
-    A cascade is defined as: ≥3 liquidation orders on the same side in the last 5 minutes
-    with total USD value ≥ $100k.
-    These are the highest-probability reversal moments in crypto.
-    Returns True if a cascade is detected, False otherwise.
-    Cached for 60 seconds to avoid hammering the API.
+    Returns cached liquidation cascade result for symbol.
+    Detection uses the public trade fills feed — large liquidations appear
+    as clusters of large same-side trades in a short window.
+    Background thread updates cache every 30s independently of signal pipeline.
     """
-    global _liq_cache
     cached = _liq_cache.get(symbol, {})
-    if time.time() - cached.get("ts", 0) < 60:
-        return cached.get("cascade", False)
+    return cached.get("cascade", False)
 
+
+def _detect_cascade_from_trades(symbol: str) -> dict:
+    """
+    Liquidation cascade detection using public trade fills.
+
+    Bitget has no public liquidation-specific endpoint — but liquidations
+    are forced market orders and appear in the public fills feed.
+    A cascade signature: many large same-side trades clustering in a short
+    window, with accelerating pace (trades arriving faster than normal).
+
+    Cascade definition:
+      ≥5 trades of ≥$10k on the same side within 2 minutes
+      AND total USD on that side ≥ $75k
+      AND trade pace in last 30s is 2x the pace in the prior 90s
+
+    Returns dict with counts, volumes, and cascade bool per side.
+    """
     try:
-        api_key    = os.getenv("BITGET_API_KEY", "")
-        secret     = os.getenv("BITGET_SECRET_KEY", "")
-        passphrase = os.getenv("BITGET_PASSPHRASE", "")
-        if not api_key:
-            return False
+        trades = _ex.fetch_trades(_sym(symbol), limit=300)
+        now    = time.time()
 
-        # Use authenticated ccxt instance for liquidation data
-        _auth_ex = ccxt.bitget({
-            "apiKey": api_key, "secret": secret, "password": passphrase,
-            "enableRateLimit": True, "options": {"defaultType": "swap"},
-        })
-        sym_bg = symbol.replace("USDT", "") + "USDT"
-        data   = _auth_ex._request("GET",
-            "/api/v2/mix/market/liquidation-order",
-            params={"symbol": sym_bg, "productType": "USDT-FUTURES", "pageSize": "50"})
+        # Bucket into: last 30s, last 2min, last 5min
+        t30s  = [t for t in trades
+                 if t["timestamp"] and now - t["timestamp"]/1000 <= 30]
+        t2min = [t for t in trades
+                 if t["timestamp"] and now - t["timestamp"]/1000 <= 120]
 
-        if not data or not isinstance(data, list):
-            _liq_cache[symbol] = {"cascade": False, "ts": time.time()}
-            return False
+        def count_side(trade_list, side, min_usd=10_000):
+            n, vol = 0, 0.0
+            for t in trade_list:
+                if t["side"] != side: continue
+                usd = float(t["price"]) * float(t["amount"])
+                if usd >= min_usd:
+                    n += 1; vol += usd
+            return n, vol
 
-        cutoff    = time.time() - 300  # last 5 minutes
-        long_liqs = [l for l in data
-                     if l.get("side") == "long"
-                     and float(l.get("ts", 0)) / 1000 > cutoff]
-        short_liqs = [l for l in data
-                      if l.get("side") == "short"
-                      and float(l.get("ts", 0)) / 1000 > cutoff]
+        # 2-minute window counts
+        bn2, bv2 = count_side(t2min, "buy")
+        sn2, sv2 = count_side(t2min, "sell")
 
-        # For SHORT reversal: large LONG liquidations (longs getting wiped = top)
-        # For LONG reversal: large SHORT liquidations (shorts getting wiped = bottom)
-        long_liq_usd  = sum(float(l.get("size", 0)) * float(l.get("price", 0))
-                            for l in long_liqs)
-        short_liq_usd = sum(float(l.get("size", 0)) * float(l.get("price", 0))
-                            for l in short_liqs)
+        # 30-second window counts (pace check)
+        bn30, bv30 = count_side(t30s, "buy",  min_usd=5_000)
+        sn30, sv30 = count_side(t30s, "sell", min_usd=5_000)
 
-        # Cascade: significant liquidations on the dominant side
-        cascade = (
-            (MODE == "SHORT" and len(long_liqs) >= 3 and long_liq_usd >= 100_000) or
-            (MODE == "LONG"  and len(short_liqs) >= 3 and short_liq_usd >= 100_000)
-        )
-        _liq_cache[symbol] = {"cascade": cascade, "ts": time.time()}
-        if cascade:
-            usd = long_liq_usd if MODE == "SHORT" else short_liq_usd
-            print(f"  [LIQ] 🚨 {symbol}: cascade detected! ${usd:,.0f} liquidated")
-        return cascade
+        # Pace ratio: are trades accelerating?
+        # If 30s count is > 40% of 2min count, pace is accelerating
+        buy_accel  = (bn30 / max(bn2, 1)) >= 0.4 if bn2 >= 3 else False
+        sell_accel = (sn30 / max(sn2, 1)) >= 0.4 if sn2 >= 3 else False
 
+        # Cascade: ≥5 large trades, ≥$75k, accelerating
+        buy_cascade  = bn2 >= 5 and bv2 >= 75_000 and buy_accel
+        sell_cascade = sn2 >= 5 and sv2 >= 75_000 and sell_accel
+
+        return {
+            "buy_count_2m":  bn2, "buy_vol_2m":  bv2,
+            "sell_count_2m": sn2, "sell_vol_2m": sv2,
+            "buy_accel":  buy_accel,  "buy_cascade":  buy_cascade,
+            "sell_accel": sell_accel, "sell_cascade": sell_cascade,
+        }
     except Exception as e:
-        if VERBOSE: print(f"  [LIQ err] {symbol}: {e}")
-        _liq_cache[symbol] = {"cascade": False, "ts": time.time()}
-        return False
+        if VERBOSE: print(f"  [LIQ detect err] {symbol}: {e}")
+        return {}
+
+
+def _scan_liquidations_loop():
+    """
+    Background thread — scans all coins for liquidation cascades every 30s.
+    Uses trade fills clustering to detect forced liquidation events.
+
+    For LONG bot:  sell cascades = shorts being liquidated = potential bottom
+    For SHORT bot: buy cascades  = longs being liquidated = potential top
+
+    Results cached in _liq_cache so check() reads them instantly.
+    [LIQ] log lines confirm the detector is alive and working.
+    """
+    print("  [LIQ] Background liquidation scanner started (trade-cluster method)")
+    while True:
+        try:
+            for sym in COINS:
+                result = _detect_cascade_from_trades(sym)
+                if not result:
+                    _liq_cache[sym] = {"cascade": False, "ts": time.time()}
+                    time.sleep(0.3)
+                    continue
+
+                # Which cascade matters depends on bot direction
+                if MODE == "LONG":
+                    # Sell cascade = shorts getting rinsed = buy the reversal
+                    cascade   = result["sell_cascade"]
+                    count     = result["sell_count_2m"]
+                    signal_usd= result["sell_vol_2m"]
+                    side_label= "SELL cascade (short liqs)"
+                else:
+                    # Buy cascade = longs getting rinsed = short the reversal
+                    cascade   = result["buy_cascade"]
+                    count     = result["buy_count_2m"]
+                    signal_usd= result["buy_vol_2m"]
+                    side_label= "BUY cascade (long liqs)"
+
+                prev = _liq_cache.get(sym, {}).get("cascade", False)
+                _liq_cache[sym] = {"cascade": cascade, "ts": time.time(), **result}
+
+                if cascade and not prev:
+                    # New cascade — log and alert
+                    print(f"  [LIQ] 🚨 {sym}: {side_label} | "
+                          f"{count} trades | ${signal_usd:,.0f} in 2min")
+                    tg(f"🚨 <b>Liquidation Cascade — {sym}</b>\n"
+                       f"{side_label}\n"
+                       f"{count} large trades | ${signal_usd:,.0f} in 2min\n"
+                       f"<i>Watching for reversal entry...</i>")
+                elif VERBOSE:
+                    # Always log so we know detector is alive
+                    bc = result["buy_count_2m"]; bv = result["buy_vol_2m"]
+                    sc = result["sell_count_2m"]; sv = result["sell_vol_2m"]
+                    if bc > 0 or sc > 0:
+                        print(f"  [LIQ] {sym}: "
+                              f"buy={bc}(${bv:,.0f}) sell={sc}(${sv:,.0f})"
+                              + (" 🔥accel" if result.get("buy_accel") or result.get("sell_accel") else ""))
+
+                time.sleep(0.4)
+
+        except Exception as e:
+            print(f"  [LIQ loop err] {e}")
+        time.sleep(30)
+
 
 # ══════════════════════════════════════════════════════════════════
 #  BTC MACRO REGIME (Daily MA200)
@@ -799,7 +1035,25 @@ class Scanner:
             if is_liq:
                 print(f"  [{symbol}] 🚨 Liquidation cascade detected — high conviction!")
 
-            # ── Compute adaptive SL/TP from ATR ──────────────────
+            # ── G7b: Liquidity Sweep (SMOG) ──────────────────────
+            # Has price just grabbed liquidity above/below a swing level
+            # and reversed? This is the highest-quality reversal confirmation
+            # in Smart Money Concepts — stops hunted, breakout traders trapped.
+            # Non-blocking: logs result but doesn't filter out non-sweep signals.
+            # Sweep adds +1.0 to score; absence is noted but not penalised.
+            # Rationale: sweep is ideal but overextended exhaustion reversals
+            # without a textbook sweep are still valid setups.
+            swept, sweep_level, sweep_reason = check_sweep(direction, coin_data)
+            if swept:
+                print(f"  [{symbol}] 🎯 SWEEP: {sweep_reason}")
+            else:
+                print(f"  [{symbol}] ℹ️  No sweep: {sweep_reason}")
+
+            # ── Compute adaptive SL/TP ────────────────────────────
+            # SL: ATR-based, placed just beyond the sweep level when
+            #     a sweep occurred (tighter, more precise invalidation)
+            # TP: structure-based (opposing swing level) when available,
+            #     ATR-based fallback otherwise
             atr   = coin_data["atr"]
             price = coin_data["close"]
             if price <= 0:
@@ -808,13 +1062,28 @@ class Scanner:
                     price = float(tick.get("last", 0) or 0)
                 except: pass
 
-            sl_raw = atr * ATR_SL_MULT
-            tp_raw = atr * ATR_TP_MULT
-            sl_pct = max(SL_PCT_MIN, min(SL_PCT_MAX, sl_raw / price))
-            tp_pct = max(sl_pct * 2.0, tp_raw / price)  # always at least 2:1 R/R
+            # SL placement
+            if swept and sweep_level > 0:
+                # Place SL just beyond the sweep level — the exact
+                # invalidation point. If price returns there, thesis is wrong.
+                buffer = atr * 0.3  # small buffer beyond sweep level
+                if direction == "LONG":
+                    sl = sweep_level - buffer
+                else:
+                    sl = sweep_level + buffer
+                sl_pct = abs(price - sl) / price
+                # Enforce hard limits even with sweep-based SL
+                sl_pct = max(SL_PCT_MIN, min(SL_PCT_MAX, sl_pct))
+                sl     = price * (1 - sl_pct) if direction == "LONG"                          else price * (1 + sl_pct)
+            else:
+                # No sweep — standard ATR-based SL
+                sl_raw = atr * ATR_SL_MULT
+                sl_pct = max(SL_PCT_MIN, min(SL_PCT_MAX, sl_raw / price))
+                sl     = price * (1 - sl_pct) if direction == "LONG"                          else price * (1 + sl_pct)
 
-            sl = price * (1 - sl_pct) if direction == "LONG" else price * (1 + sl_pct)
-            tp = price * (1 + tp_pct) if direction == "LONG" else price * (1 - tp_pct)
+            # TP placement — structure-aware
+            tp     = get_structure_tp(direction, coin_data, price, atr)
+            tp_pct = abs(tp - price) / price
 
             # ── ML gate ───────────────────────────────────────────
             now_h   = datetime.now(timezone.utc).hour
@@ -833,11 +1102,13 @@ class Scanner:
                 "hour_utc":          now_h,
                 "is_liq_cascade":    1.0 if is_liq else 0.0,
                 "btc_regime":        float(regime["val"]),
+                "sweep_found":       1.0 if swept else 0.0,
             }
 
             prob  = ml_score(direction, features)
             ml_n  = count_completed()
-            score = self._compute_score(features, is_liq, prob, ml_n)
+            score = self._compute_score(features, is_liq, prob, ml_n,
+                                         swept=swept)
 
             if ml_n >= ML_MIN_SAMPLES and (_long_model or _short_model):
                 threshold = 0.52  # slightly above coin flip — model calibrated
@@ -870,6 +1141,7 @@ class Scanner:
                 "vol_spike": round(vol_spike, 2), "wick": round(wick_ratio, 2),
                 "funding": round(funding, 5), "ml_prob": round(prob, 3),
                 "score": round(score, 2), "is_liq": is_liq,
+                "swept": swept, "sweep_level": round(sweep_level, 4),
             }
 
         except Exception as e:
@@ -878,7 +1150,8 @@ class Scanner:
             return None
 
     def _compute_score(self, features: dict, is_liq: bool,
-                       ml_prob: float, ml_n: int) -> float:
+                       ml_prob: float, ml_n: int,
+                       swept: bool = False) -> float:
         """
         Composite signal score 0–10. Higher = more conviction.
         Used for position sizing and Telegram display.
@@ -901,6 +1174,9 @@ class Scanner:
         if   vs >= 3.0: score += 1.0
         elif vs >= 2.0: score += 0.5
 
+        # Liquidity sweep (SMOG)
+        if swept: score += 1.0
+
         # Liquidation cascade
         if is_liq: score += 1.5
 
@@ -915,10 +1191,11 @@ class Scanner:
         self.cooldowns[sig["symbol"]] = time.time()
         self._write_active(sig["symbol"], sig["direction"])
 
-        liq  = " 🚨 LIQ CASCADE" if sig.get("is_liq") else ""
-        rr   = round(sig["tp_pct"] / sig["sl_pct"], 1) if sig["sl_pct"] > 0 else 2.0
+        liq   = " 🚨 LIQ CASCADE" if sig.get("is_liq") else ""
+        sweep = " 🎯 SWEEP" if sig.get("swept") else ""
+        rr    = round(sig["tp_pct"] / sig["sl_pct"], 1) if sig["sl_pct"] > 0 else 2.0
 
-        tg(f"{BOT_NAME} <b>REVERSAL {sig['direction']} — {sig['symbol']}</b>{liq}\n\n"
+        tg(f"{BOT_NAME} <b>REVERSAL {sig['direction']} — {sig['symbol']}</b>{sweep}{liq}\n\n"
            f"Entry  <b>${sig['entry']:.6g}</b>\n"
            f"🛑 SL   ${sig['sl']:.6g}  (-{sig['sl_pct']*100:.2f}%)\n"
            f"🎯 TP   ${sig['tp']:.6g}  (+{sig['tp_pct']*100:.2f}%)  R/R {rr}x\n\n"
@@ -951,6 +1228,7 @@ class Scanner:
                         f"BTC RSI {sig['htf_rsi']:.0f}",
                         f"Vol {sig['vol_spike']}x",
                         f"Wick {sig['wick']}",
+                        ("SWEEP " + str(sig['sweep_level'])) if sig.get('swept') else "No sweep",
                         f"Score {sig['score']}",
                     ],
                 ))
@@ -1083,6 +1361,7 @@ class Scanner:
         print("  Connectivity test done\n")
 
         threading.Thread(target=self._track_outcomes, daemon=True).start()
+        threading.Thread(target=_scan_liquidations_loop, daemon=True).start()
 
         bal = "unknown"
         try:
