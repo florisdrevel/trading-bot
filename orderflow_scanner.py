@@ -1635,6 +1635,19 @@ class Scanner:
                         print(f"  [Outcome] {marker} {symbol} "
                               f"{pnl*100:+.2f}% in {age_min:.0f}m "
                               f"(closed on exchange)")
+                        # Send Telegram close notification
+                        # This covers cases where the executor missed the close
+                        # (position closed by Bitget SL/TP before executor recovered it)
+                        emoji = "🏆" if pnl > 0 else "🛑"
+                        result = "WIN" if pnl > 0 else "LOSS"
+                        sign = "+" if pnl >= 0 else ""
+                        tg(f"{BOT_NAME} {emoji} <b>TRADE CLOSED — {result}</b>\n"
+                           f"{symbol} {direction}\n\n"
+                           f"Entry:  ${entry:.6g}\n"
+                           f"Exit:   ${price:.6g}\n"
+                           f"P&L:    <b>{sign}{pnl*100:.2f}%</b>\n"
+                           f"Hold:   {age_min:.0f}min\n"
+                           f"<i>via outcome tracker</i>")
                         continue
 
                     # ── Secondary: price-based checks ─────────────────────
