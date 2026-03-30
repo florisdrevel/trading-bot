@@ -780,27 +780,23 @@ class TradeExecutor:
                 sym_info_t    = self.client.get_symbol_info(symbol)
                 price_place_t = int(sym_info_t.get("pricePlace", 4))
                 vol_place_t   = int(sym_info_t.get("volumePlace", 2))
+                min_size      = float(sym_info_t.get("minTradeNum", 0.001))
 
                 # Half position sizes
                 qty_tp1    = round(qty * TP1_CLOSE_PCT, vol_place_t)   # 50%
                 qty_runner = round(qty - qty_tp1, vol_place_t)          # remaining 50%
-                min_size   = float(sym_info_t.get("minTradeNum", 0.001))
 
-                # ── Fixed TP1 limit order (reduce-only) ──────────────
-                if qty_tp1 >= min_size:
+                can_split = (qty_tp1 >= min_size and qty_runner >= min_size)
+
+                if can_split:
+                    # ── Hybrid exit: fixed TP1 on 50% + trail on runner ──
                     close_side = "sell" if direction == "LONG" else "buy"
                     tp1_result = self.client.place_limit_order(
                         symbol, close_side, qty_tp1, tp1,
                         reduce_only=True, client_oid=_client_oid("tp1_fix"))
                     tp1_order_id = tp1_result.get("orderId", "") if tp1_result else ""
                     print(f"  [EX] ✅ Fixed TP1 limit: {close_side} {qty_tp1} @ {_fp(tp1)}")
-                else:
-                    print(f"  [EX] TP1 qty {qty_tp1} below min {min_size} — skipping partial")
 
-                # ── Trailing stop on runner (remaining 50%) ───────────
-                # Activates immediately at entry price so it follows from the start.
-                # Trails 1.5% from peak — wide enough to survive normal pullbacks.
-                if qty_runner >= min_size:
                     trail_hold_side = "buy" if direction == "LONG" else "sell"
                     trail_body = {
                         "symbol":       _bg_symbol(symbol),
@@ -809,19 +805,41 @@ class TradeExecutor:
                         "planType":     "moving_plan",
                         "triggerPrice": f"{actual_price:.{price_place_t}f}",
                         "triggerType":  "mark_price",
-                        "rangeRate":    "2",   # 1.5% callback — Bitget takes integer %
+                        "rangeRate":    "2",
                         "holdSide":     trail_hold_side,
                         "size":         f"{qty_runner:.{vol_place_t}f}",
                     }
-                    trail_result = self.client._request(
+                    self.client._request(
                         "POST", "/api/v2/mix/order/place-tpsl-order", body=trail_body)
                     print(f"  [EX] ✅ Trailing stop: runner {qty_runner} "
                           f"@ 2% callback from {_fp(actual_price)}")
+
                 else:
-                    print(f"  [EX] Runner qty {qty_runner} below min — trail skipped")
+                    # ── Fallback: full position trailing stop ─────────────
+                    # Position too small to split (common on small accounts).
+                    # Place trailing stop on full qty — exits entire position
+                    # when price pulls back 2% from peak.
+                    print(f"  [EX] Position too small to split "
+                          f"(qty={qty} min={min_size}) — full trail on whole position")
+                    trail_hold_side = "buy" if direction == "LONG" else "sell"
+                    trail_body = {
+                        "symbol":       _bg_symbol(symbol),
+                        "productType":  PRODUCT_TYPE,
+                        "marginCoin":   MARGIN_COIN,
+                        "planType":     "moving_plan",
+                        "triggerPrice": f"{actual_price:.{price_place_t}f}",
+                        "triggerType":  "mark_price",
+                        "rangeRate":    "2",
+                        "holdSide":     trail_hold_side,
+                        "size":         f"{qty:.{vol_place_t}f}",
+                    }
+                    self.client._request(
+                        "POST", "/api/v2/mix/order/place-tpsl-order", body=trail_body)
+                    print(f"  [EX] ✅ Full trailing stop: {qty} @ 2% from {_fp(actual_price)}")
 
             except Exception as _te:
                 print(f"  [EX] ⚠️ TP/Trail setup FAILED: {_te}")
+                import traceback; traceback.print_exc()
 
             # Record trade
             trade = ActiveTrade(
