@@ -125,6 +125,7 @@ _htf_cache        = {"bias": "NEUTRAL", "extended": False, "rsi": 50.0,
                      "ema20": 0.0, "price": 0.0, "dist_pct": 0.0, "ts": 0}
 _news_cache       = {"events": [], "ts": 0}
 _liq_cache        = {}   # symbol -> {"cascade": bool, "ts": float}
+_liq_alerted      = {}   # symbol -> last alert timestamp (spam prevention)
 
 # News fallback calendar
 _NEWS_FALLBACK = [
@@ -615,17 +616,27 @@ def _scan_liquidations_loop():
                     signal_usd= result["buy_vol_2m"]
                     side_label= "BUY cascade (long liqs)"
 
-                prev = _liq_cache.get(sym, {}).get("cascade", False)
                 _liq_cache[sym] = {"cascade": cascade, "ts": time.time(), **result}
 
-                if cascade and not prev:
-                    # New cascade — log and alert
+                # Alert cooldown: 5 minutes per symbol to prevent spam
+                # A cascade persists in the 2-min window for multiple loops —
+                # without cooldown the same event triggers repeated alerts
+                last_alert  = _liq_alerted.get(sym, 0)
+                alert_ready = time.time() - last_alert > 300  # 5 min cooldown
+
+                if cascade and alert_ready:
+                    _liq_alerted[sym] = time.time()
                     print(f"  [LIQ] 🚨 {sym}: {side_label} | "
                           f"{count} trades | ${signal_usd:,.0f} in 2min")
                     tg(f"🚨 <b>Liquidation Cascade — {sym}</b>\n"
                        f"{side_label}\n"
                        f"{count} large trades | ${signal_usd:,.0f} in 2min\n"
                        f"<i>Watching for reversal entry...</i>")
+                elif cascade and not alert_ready:
+                    remaining = int(300 - (time.time() - last_alert))
+                    if VERBOSE:
+                        print(f"  [LIQ] {sym}: cascade ongoing "
+                              f"(alert cooldown {remaining}s)")
                 elif VERBOSE:
                     # Always log so we know detector is alive
                     bc = result["buy_count_2m"]; bv = result["buy_vol_2m"]
