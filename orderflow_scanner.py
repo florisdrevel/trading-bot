@@ -1106,11 +1106,30 @@ class Scanner:
                 return None
             print(f"  [{symbol}] ✅ CASCADE funding: {funding:.5f}")
 
-            # ── Get OHLCV data for price, ATR, sweep ─────────────
+            # ── Get OHLCV data for price, ATR, sweep, coin RSI ──
             coin_data = get_ohlcv_analysis(symbol, "15m", limit=60)
             if not coin_data:
                 print(f"  [{symbol}] ❌ CASCADE: OHLCV fetch failed")
                 return None
+
+            # ── Per-coin RSI confirmation for cascade ─────────────
+            # BTC RSI ≥70 confirms macro exhaustion but doesn't mean
+            # THIS coin is also extended. Require the coin itself to
+            # show local overbought/oversold before entering.
+            # Threshold slightly looser than normal path (65/35 vs 60/40)
+            # because cascade entries are already higher conviction.
+            coin_rsi = coin_data.get("rsi", 50.0)
+            CASCADE_COIN_RSI_OB = 65.0
+            CASCADE_COIN_RSI_OS = 35.0
+            if direction == "SHORT" and coin_rsi < CASCADE_COIN_RSI_OB:
+                print(f"  [{symbol}] ❌ CASCADE: Coin RSI {coin_rsi:.0f} < {CASCADE_COIN_RSI_OB:.0f} "
+                      f"— coin not overbought enough")
+                return None
+            if direction == "LONG" and coin_rsi > CASCADE_COIN_RSI_OS:
+                print(f"  [{symbol}] ❌ CASCADE: Coin RSI {coin_rsi:.0f} > {CASCADE_COIN_RSI_OS:.0f} "
+                      f"— coin not oversold enough")
+                return None
+            print(f"  [{symbol}] ✅ CASCADE coin RSI: {coin_rsi:.0f}")
 
             atr   = coin_data["atr"]
             price = coin_data["close"]
