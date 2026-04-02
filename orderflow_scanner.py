@@ -29,7 +29,7 @@ Added in v3.0:
   - Adaptive SL based on ATR not fixed % (respects actual coin volatility)
 """
 
-import os, sys, time, json, sqlite3, threading
+import os, sys, time, json, sqlite3, threading, math
 from datetime import datetime, timezone, timedelta
 from dataclasses import dataclass
 import numpy as np
@@ -111,6 +111,7 @@ ML_FEATURES = [
     "is_liq_cascade",   # 1 if liquidation cascade detected
     "btc_regime",       # 1=BULL, 0=BEAR (macro context)
     "sweep_found",      # 1 if swing level sweep detected (SMOG)
+    "vol_regime",        # 0=LOW 1=NORMAL 2=HIGH 3=EXTREME
 ]
 
 _DATA_DIR  = os.getenv("DATA_DIR", "/app/data" if os.path.isdir("/app/data") else "/tmp")
@@ -139,6 +140,7 @@ _htf_cache        = {"bias": "NEUTRAL", "extended": False, "rsi": 50.0,
                      "ema20": 0.0, "price": 0.0, "dist_pct": 0.0, "ts": 0}
 _news_cache       = {"events": [], "ts": 0}
 _liq_cache        = {}   # symbol -> {"cascade": bool, "ts": float}
+_vol_cache        = {"rv": 0.02, "regime": "NORMAL", "multipliers": {}, "ts": 0}
 _liq_alerted      = {}   # symbol -> last alert timestamp (spam prevention)
 
 # News fallback calendar
@@ -600,8 +602,9 @@ def _detect_cascade_from_trades(symbol: str) -> dict:
         sell_accel = (sn30 / max(sn2, 1)) >= 0.4 if sn2 >= 3 else False
 
         # Cascade: ≥5 large trades, ≥$75k, accelerating
-        buy_cascade  = bn2 >= 5 and bv2 >= 75_000 and buy_accel
-        sell_cascade = sn2 >= 5 and sv2 >= 75_000 and sell_accel
+        casc_usd_min = get_scaled_thresholds()["cascade_usd"]
+        buy_cascade  = bn2 >= 5 and bv2 >= casc_usd_min and buy_accel
+        sell_cascade = sn2 >= 5 and sv2 >= casc_usd_min and sell_accel
 
         return {
             "buy_count_2m":  bn2, "buy_vol_2m":  bv2,
@@ -706,6 +709,122 @@ def get_btc_regime() -> dict:
         print(f"  [Regime] BTC ${closes[-1]:,.0f} vs MA200 ${ma200:,.0f} → {regime}")
     except Exception as e:
         print(f"  [Regime err] {e}")
+# ══════════════════════════════════════════════════════════════════
+#  REALISED VOLATILITY & REGIME (Yang-Zhang estimator)
+# ══════════════════════════════════════════════════════════════════
+def get_vol_regime() -> dict:
+    """
+    Compute BTC realised volatility using Yang-Zhang estimator on 1h candles.
+    Refreshed every 30 minutes alongside the HTF cache.
+
+    Yang-Zhang is preferred over stddev of returns because it:
+    1. Uses full OHLC path (not just close-to-close)
+    2. Accounts for overnight gaps (open-to-close + close-to-open components)
+    3. Is path-dependent — distinguishes trending vol from oscillating vol
+
+    Regime classification (daily vol equivalent):
+      LOW:     < 1.5% daily  — calm, thresholds tighter
+      NORMAL:  1.5-3.5%      — baseline
+      HIGH:    3.5-6.0%      — volatile, thresholds wider
+      EXTREME: > 6.0%        — crisis, thresholds much wider
+
+    Returns dict with rv (annualised), daily_rv, regime, and multipliers
+    for each threshold that should scale with volatility.
+    """
+    global _vol_cache
+    if time.time() - _vol_cache["ts"] < 1800:
+        return _vol_cache
+    try:
+        ohlcv = _ex.fetch_ohlcv("BTC/USDT:USDT", "1h", limit=48)
+        if len(ohlcv) < 24:
+            return _vol_cache
+
+        window = min(24, len(ohlcv))
+        bars   = ohlcv[-window:]
+
+        # Yang-Zhang components
+        log_oc, log_co, rs_sum = [], [], 0.0
+        for i, b in enumerate(bars):
+            o, h, l, c = b[1], b[2], b[3], b[4]
+            log_oc.append(math.log(c / o) if o > 0 else 0)
+            if i > 0:
+                prev_c = bars[i-1][4]
+                log_co.append(math.log(o / prev_c) if prev_c > 0 else 0)
+            # Rogers-Satchell (intrabar path)
+            if h > 0 and l > 0 and c > 0 and o > 0:
+                rs_sum += (math.log(h/c) * math.log(h/o) +
+                           math.log(l/c) * math.log(l/o))
+
+        n = window
+        if len(log_co) < 2:
+            return _vol_cache
+
+        var_oc = sum(x**2 for x in log_oc) / (n - 1)
+        var_co = sum(x**2 for x in log_co) / (len(log_co) - 1)
+        rs     = rs_sum / n
+        k      = 0.34 / (1.34 + (n + 1) / max(n - 1, 1))
+
+        yz_var   = var_co + k * var_oc + (1 - k) * rs
+        rv_ann   = math.sqrt(max(yz_var, 0) * 8760)   # annualised (8760 hours/year)
+        rv_daily = rv_ann / math.sqrt(365)
+
+        # Regime classification
+        if   rv_daily < 0.015: regime = "LOW"
+        elif rv_daily < 0.035: regime = "NORMAL"
+        elif rv_daily < 0.060: regime = "HIGH"
+        else:                  regime = "EXTREME"
+
+        # Threshold multipliers — scale gates relative to NORMAL baseline
+        # Extension: needs to be wider in high vol (1.5% is noise when BTC moves 5%/day)
+        # OB: needs to be stricter in high vol (OB swings wildly during crashes)
+        # Cascade USD: needs to be larger in high vol (more $ flows through normally)
+        # Vol spike: needs to be larger in high vol (baseline volume already elevated)
+        mult = {
+            "LOW":     {"extension": 0.70, "ob": 0.80, "cascade_usd": 0.60, "vol_spike": 0.80},
+            "NORMAL":  {"extension": 1.00, "ob": 1.00, "cascade_usd": 1.00, "vol_spike": 1.00},
+            "HIGH":    {"extension": 1.50, "ob": 1.25, "cascade_usd": 1.60, "vol_spike": 1.30},
+            "EXTREME": {"extension": 2.50, "ob": 1.50, "cascade_usd": 2.50, "vol_spike": 1.60},
+        }[regime]
+
+        _vol_cache = {
+            "rv":          round(rv_ann, 4),
+            "daily_rv":    round(rv_daily, 4),
+            "regime":      regime,
+            "multipliers": mult,
+            "ts":          time.time(),
+        }
+        print(f"  [VOL] Regime: {regime} | Daily RV: {rv_daily*100:.2f}% | "
+              f"Ann RV: {rv_ann*100:.1f}% | "
+              f"ext×{mult['extension']:.2f} ob×{mult['ob']:.2f} "
+              f"casc×{mult['cascade_usd']:.2f} vol×{mult['vol_spike']:.2f}")
+
+    except Exception as e:
+        print(f"  [VOL err] {e}")
+    return _vol_cache
+
+
+def get_scaled_thresholds() -> dict:
+    """
+    Return all threshold values scaled to the current volatility regime.
+    Called once per signal check so gates always use regime-appropriate values.
+    """
+    vol   = get_vol_regime()
+    mult  = vol["multipliers"]
+    return {
+        # G2 — HTF extension
+        "htf_extension":  HTF_EXTENSION_PCT * mult["extension"],
+        # G1 — OB imbalance (tighter in high vol = higher threshold needed)
+        "ob_min":         OB_IMBALANCE_MIN  * mult["ob"],
+        # G6 — Volume spike
+        "vol_spike_mult": VOL_SPIKE_MULT    * mult["vol_spike"],
+        # Cascade USD threshold
+        "cascade_usd":    75_000            * mult["cascade_usd"],
+        # Raw regime for logging
+        "regime":         vol["regime"],
+        "daily_rv_pct":   round(vol["daily_rv"] * 100, 2),
+    }
+
+
     return _btc_regime_cache
 
 # ══════════════════════════════════════════════════════════════════
@@ -901,7 +1020,24 @@ def retrain_ml(db_path, models_dir, mode):
         auc    = scores.mean()
         print(f"  [ML] AUC={auc:.3f} on {len(df)} trades | features: {available}")
 
-        if auc > 0.55:
+        # Get current model's AUC for comparison
+        current_meta = _long_meta if mode == "LONG" else _short_meta
+        current_auc  = current_meta.get("auc", 0.0)
+        auc_improvement = auc - current_auc
+        MIN_AUC_FLOOR       = 0.55   # absolute minimum — below this, never deploy
+        MIN_AUC_IMPROVEMENT = 0.02   # must improve by at least 0.02 over current model
+
+        print(f"  [ML] Current AUC: {current_auc:.3f} | New AUC: {auc:.3f} | "
+              f"Improvement: {auc_improvement:+.3f} (need +{MIN_AUC_IMPROVEMENT})")
+
+        if auc < MIN_AUC_FLOOR:
+            print(f"  [ML] AUC {auc:.3f} below floor {MIN_AUC_FLOOR} — keeping existing model")
+        elif current_auc > 0 and auc_improvement < MIN_AUC_IMPROVEMENT:
+            print(f"  [ML] Improvement {auc_improvement:+.3f} < {MIN_AUC_IMPROVEMENT} required "
+                  f"— keeping existing model (no regression)")
+        else:
+            # New model is meaningfully better — deploy it
+            reason = "first model" if current_auc == 0 else f"+{auc_improvement:.3f} improvement"
             cal = CalibratedClassifierCV(base_m, cv=5, method="isotonic")
             cal.fit(X, y)
             path = os.path.join(models_dir, f"live_{mode.lower()}_model.pkl")
@@ -912,15 +1048,14 @@ def retrain_ml(db_path, models_dir, mode):
                 }}, f)
             if mode == "LONG":
                 globals()["_long_model"]  = cal
-                globals()["_long_meta"]   = {"features": available}
+                globals()["_long_meta"]   = {"features": available, "auc": auc}
             else:
                 globals()["_short_model"] = cal
-                globals()["_short_meta"]  = {"features": available}
-            tg(f"🧠 <b>ML Retrained [{mode}]</b>\n"
-               f"Trades: {len(df)} | AUC: {auc:.3f}\n"
+                globals()["_short_meta"]  = {"features": available, "auc": auc}
+            print(f"  [ML] ✅ Model deployed ({reason})")
+            tg(f"🧠 <b>ML Updated [{mode}]</b>\n"
+               f"Trades: {len(df)} | AUC: {auc:.3f} ({reason})\n"
                f"Features: {len(available)}")
-        else:
-            print(f"  [ML] AUC {auc:.3f} too low — keeping existing model")
     except Exception as e:
         print(f"  [ML retrain err] {e}")
 
@@ -1199,6 +1334,7 @@ class Scanner:
                 "is_liq_cascade":    1.0,
                 "btc_regime":        float(regime["val"]),
                 "sweep_found":       1.0 if swept else 0.0,
+                "vol_regime":        float(vol_regime_int),
             }
 
             prob  = ml_score(direction, features)
@@ -1261,18 +1397,31 @@ class Scanner:
 
     def check(self, symbol: str):
         try:
-            # ── G1: Order book imbalance ──────────────────────────
+            # ── Fetch current volatility regime + scaled thresholds ──
+            thresholds = get_scaled_thresholds()
+            ob_min_scaled  = thresholds["ob_min"]
+            ext_scaled     = thresholds["htf_extension"]
+            vol_mult_scaled= thresholds["vol_spike_mult"]
+            vol_regime_str = thresholds["regime"]
+            vol_regime_int = {"LOW":0,"NORMAL":1,"HIGH":2,"EXTREME":3}.get(vol_regime_str,1)
+            if VERBOSE:
+                print(f"  [{symbol}] 📊 Vol regime: {vol_regime_str} "
+                      f"({thresholds['daily_rv_pct']:.2f}%/day) | "
+                      f"OB≥{ob_min_scaled:.2f} ext≥{ext_scaled*100:.2f}% "
+                      f"vol≥{vol_mult_scaled:.2f}x")
+
+            # ── G1: Order book imbalance (vol-scaled) ─────────────
             ob       = get_ob(symbol)
-            is_long  = MODE == "LONG"  and ob >= OB_IMBALANCE_MIN
-            is_short = MODE == "SHORT" and ob <= (1 / OB_IMBALANCE_MIN)
+            is_long  = MODE == "LONG"  and ob >= ob_min_scaled
+            is_short = MODE == "SHORT" and ob <= (1 / ob_min_scaled)
             if not is_long and not is_short:
                 if VERBOSE:
-                    threshold = OB_IMBALANCE_MIN if MODE == "LONG" else round(1/OB_IMBALANCE_MIN, 3)
+                    threshold = ob_min_scaled if MODE == "LONG" else round(1/ob_min_scaled, 3)
                     print(f"  [{symbol}] ❌ G1:OB {ob:.2f} "
-                          f"(need {'≥' if MODE=='LONG' else '≤'}{threshold})")
+                          f"(need {'≥' if MODE=='LONG' else '≤'}{threshold:.2f} [{vol_regime_str}])")
                 return None
             direction = "LONG" if is_long else "SHORT"
-            print(f"  [{symbol}] ✅ G1:OB {ob:.2f} → {direction}")
+            print(f"  [{symbol}] ✅ G1:OB {ob:.2f} → {direction} [{vol_regime_str}]")
 
             # ── News blackout ─────────────────────────────────────
             blocked, reason = is_news_blackout()
@@ -1296,9 +1445,9 @@ class Scanner:
             if direction == "LONG" and bias != "BEARISH":
                 print(f"  [{symbol}] ❌ G2:HTF {bias} — LONG needs BEARISH")
                 return None
-            if not htf["extended"]:
+            if abs(htf["dist_pct"]) < ext_scaled:
                 print(f"  [{symbol}] ❌ G2:HTF dist {htf['dist_pct']*100:+.2f}% "
-                      f"— need ≥{HTF_EXTENSION_PCT*100:.1f}%")
+                      f"— need ≥{ext_scaled*100:.2f}% [{vol_regime_str}]")
                 return None
             if direction == "SHORT" and rsi < HTF_RSI_OB:
                 print(f"  [{symbol}] ❌ G2:HTF RSI {rsi:.0f} — SHORT needs >{HTF_RSI_OB:.0f}")
@@ -1355,10 +1504,10 @@ class Scanner:
             # Signal candle must have elevated volume — confirms
             # that institutional participants are actually involved.
             vol_spike = coin_data.get("vol_spike", 1.0)
-            if vol_spike < VOL_SPIKE_MULT:
-                print(f"  [{symbol}] ❌ G6:Vol spike {vol_spike:.2f}x < {VOL_SPIKE_MULT}x")
+            if vol_spike < vol_mult_scaled:
+                print(f"  [{symbol}] ❌ G6:Vol spike {vol_spike:.2f}x < {vol_mult_scaled:.2f}x [{vol_regime_str}]")
                 return None
-            print(f"  [{symbol}] ✅ G6:Vol spike {vol_spike:.2f}x")
+            print(f"  [{symbol}] ✅ G6:Vol spike {vol_spike:.2f}x [{vol_regime_str}]")
 
             # ── G7: Rejection wick ────────────────────────────────
             # Price action must show a rejection wick in the reversal direction.
@@ -1446,6 +1595,7 @@ class Scanner:
                 "is_liq_cascade":    1.0 if is_liq else 0.0,
                 "btc_regime":        float(regime["val"]),
                 "sweep_found":       1.0 if swept else 0.0,
+                "vol_regime":        float(vol_regime_int),
             }
 
             prob  = ml_score(direction, features)
