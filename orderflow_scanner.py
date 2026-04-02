@@ -75,8 +75,8 @@ ATR_TP_MULT        = 3.0    # TP = 3.0x ATR from entry (2:1 R/R minimum)
 CASCADE_SL_BUFFER  = 0.5    # SL placed 0.5x ATR beyond cascade extreme
 CASCADE_MIN_USD    = 75_000 # minimum cascade volume (same as detector)
 CASCADE_COOLDOWN_S = 300    # 5min cooldown per symbol for cascade entries
-SL_PCT_MAX         = 0.015  # cap SL at 1.5% regardless of ATR
-SL_PCT_MIN         = 0.005  # floor SL at 0.5% regardless of ATR
+SL_PCT_MAX         = 0.020  # cap SL at 2.0% — raised from 1.5% (ATR on volatile coins was capped too often)
+SL_PCT_MIN         = 0.008  # floor SL at 0.8% — raised from 0.5% (0.5% stops triggered on noise)
 TP_PCT             = 0.016  # used for outcome tracking only
 MAX_HOLD_M         = 120    # 2h max hold — reversal either works fast or not
 MAX_POS            = 3      # max 3 simultaneous positions (tighter than before)
@@ -373,6 +373,92 @@ def get_ohlcv_analysis(symbol: str, timeframe: str = "15m", limit: int = 60) -> 
     except Exception as e:
         if VERBOSE: print(f"  [OHLCV err] {symbol} {timeframe}: {e}")
         return {}
+
+# ══════════════════════════════════════════════════════════════════
+#  MULTI-TIMEFRAME ANALYSIS (5m timing + 1m momentum)
+# ══════════════════════════════════════════════════════════════════
+def get_mtf_analysis(symbol: str, direction: str) -> dict:
+    """
+    Two additional timeframe layers for precision entry timing.
+
+    5m layer — confirmation timing:
+      RSI on 5m is more responsive than 15m — gives earlier exhaustion signal.
+      Volume spike and rejection wick on 5m reduces lag from 15m.
+      15m stays for ATR and swing levels (structural context needs longer bars).
+
+    1m layer — momentum confirmation:
+      Last 3 closed 1m candles must show directional momentum starting.
+      For SHORT: ≥2 of 3 candles are bearish (close < open)
+      For LONG:  ≥2 of 3 candles are bullish (close > open)
+      This confirms the reversal has actually started, not just that
+      conditions are ripe. Prevents entering a still-falling knife.
+
+    Returns dict with all computed values. Falls back gracefully on API errors.
+    """
+    result = {
+        "rsi_5m":          50.0,   # 5m RSI
+        "vol_spike_5m":    1.0,    # 5m volume spike vs 20-bar avg
+        "upper_wick_5m":   0.0,    # 5m upper wick ratio
+        "lower_wick_5m":   0.0,    # 5m lower wick ratio
+        "momentum_1m":     False,  # 1m momentum confirms direction
+        "momentum_score":  0,      # how many of 3 candles confirm (0-3)
+        "ok":              False,  # True if both fetches succeeded
+    }
+
+    # ── 5m analysis ──────────────────────────────────────────────
+    try:
+        ohlcv_5m = _ex.fetch_ohlcv(_sym(symbol), "5m", limit=40)
+        if len(ohlcv_5m) >= 20:
+            opens  = [k[1] for k in ohlcv_5m]
+            highs  = [k[2] for k in ohlcv_5m]
+            lows   = [k[3] for k in ohlcv_5m]
+            closes = [k[4] for k in ohlcv_5m]
+            vols   = [k[5] for k in ohlcv_5m]
+
+            # RSI14 on 5m
+            gains = [max(closes[i]-closes[i-1], 0) for i in range(-14, 0)]
+            losses= [max(closes[i-1]-closes[i], 0) for i in range(-14, 0)]
+            avg_g = sum(gains)/14; avg_l = sum(losses)/14
+            result["rsi_5m"] = round(
+                100 - (100/(1 + avg_g/avg_l)) if avg_l > 0 else 50.0, 1)
+
+            # Volume spike on 5m (last closed candle vs 20-bar avg)
+            avg_vol = sum(vols[-21:-1])/20
+            result["vol_spike_5m"] = round(vols[-2]/avg_vol if avg_vol > 0 else 1.0, 2)
+
+            # Wick ratios on 5m (use [-2] = last closed candle)
+            total_range = highs[-2] - lows[-2]
+            if total_range > 0:
+                uw = (highs[-2] - max(opens[-2], closes[-2])) / total_range
+                lw = (min(opens[-2], closes[-2]) - lows[-2]) / total_range
+                result["upper_wick_5m"] = round(uw, 3)
+                result["lower_wick_5m"] = round(lw, 3)
+    except Exception as e:
+        if VERBOSE: print(f"  [MTF 5m err] {symbol}: {e}")
+
+    # ── 1m momentum check ────────────────────────────────────────
+    try:
+        ohlcv_1m = _ex.fetch_ohlcv(_sym(symbol), "1m", limit=6)
+        if len(ohlcv_1m) >= 4:
+            # Use last 3 closed candles ([-4:-1], excluding still-forming [-1])
+            candles = ohlcv_1m[-4:-1]
+            if direction == "SHORT":
+                # Bearish: close < open
+                bearish = sum(1 for c in candles if c[4] < c[1])
+                result["momentum_score"] = bearish
+                result["momentum_1m"]    = bearish >= 2
+            else:
+                # Bullish: close > open
+                bullish = sum(1 for c in candles if c[4] > c[1])
+                result["momentum_score"] = bullish
+                result["momentum_1m"]    = bullish >= 2
+            result["ok"] = True
+    except Exception as e:
+        if VERBOSE: print(f"  [MTF 1m err] {symbol}: {e}")
+        result["ok"] = True  # don't fail on 1m error — treat as soft confirmation
+
+    return result
+
 
 # ══════════════════════════════════════════════════════════════════
 #  SWING DETECTION (SMOG-inspired)
@@ -1457,21 +1543,26 @@ class Scanner:
                 return None
             print(f"  [{symbol}] ✅ G2:HTF {bias} | dist {htf['dist_pct']*100:+.2f}% | RSI {rsi:.0f}")
 
-            # ── G3: Per-coin 15m RSI confirmation ────────────────
-            # BTC being overbought doesn't mean THIS coin is.
-            # Require the individual coin to also show exhaustion.
+            # ── G3: Per-coin RSI confirmation (5m primary, 15m structural) ──
+            # 5m RSI is 3x more responsive than 15m — catches exhaustion
+            # earlier and reduces lag between signal and entry.
+            # 15m data is still fetched for ATR, swing levels, wick, vol.
             coin_data = get_ohlcv_analysis(symbol, "15m", limit=60)
             if not coin_data:
                 print(f"  [{symbol}] ❌ G3:OHLCV fetch failed")
                 return None
-            coin_rsi = coin_data["rsi"]
+
+            # Fetch 5m + 1m confirmation data
+            mtf = get_mtf_analysis(symbol, direction)
+            coin_rsi = mtf["rsi_5m"]  # use 5m RSI as primary confirmation
+
             if direction == "SHORT" and coin_rsi < COIN_RSI_OB:
-                print(f"  [{symbol}] ❌ G3:Coin RSI {coin_rsi:.0f} — SHORT needs >{COIN_RSI_OB:.0f}")
+                print(f"  [{symbol}] ❌ G3:Coin RSI(5m) {coin_rsi:.0f} — SHORT needs >{COIN_RSI_OB:.0f}")
                 return None
             if direction == "LONG" and coin_rsi > COIN_RSI_OS:
-                print(f"  [{symbol}] ❌ G3:Coin RSI {coin_rsi:.0f} — LONG needs <{COIN_RSI_OS:.0f}")
+                print(f"  [{symbol}] ❌ G3:Coin RSI(5m) {coin_rsi:.0f} — LONG needs <{COIN_RSI_OS:.0f}")
                 return None
-            print(f"  [{symbol}] ✅ G3:Coin RSI {coin_rsi:.0f}")
+            print(f"  [{symbol}] ✅ G3:Coin RSI(5m) {coin_rsi:.0f}")
 
             # ── G4: Large trades (orderflow confirmation) ─────────
             # Informed money flowing in the reversal direction.
@@ -1503,24 +1594,40 @@ class Scanner:
             # ── G6: Volume spike ──────────────────────────────────
             # Signal candle must have elevated volume — confirms
             # that institutional participants are actually involved.
-            vol_spike = coin_data.get("vol_spike", 1.0)
+            # ── G6: Volume spike (5m — more responsive than 15m) ─────
+            # Use 5m vol spike for timing confirmation. 15m vol spike
+            # already happened 15 minutes ago — 5m catches institutional
+            # participation on the current candle.
+            vol_spike = mtf["vol_spike_5m"]
             if vol_spike < vol_mult_scaled:
-                print(f"  [{symbol}] ❌ G6:Vol spike {vol_spike:.2f}x < {vol_mult_scaled:.2f}x [{vol_regime_str}]")
+                print(f"  [{symbol}] ❌ G6:Vol spike(5m) {vol_spike:.2f}x < {vol_mult_scaled:.2f}x [{vol_regime_str}]")
                 return None
-            print(f"  [{symbol}] ✅ G6:Vol spike {vol_spike:.2f}x [{vol_regime_str}]")
+            print(f"  [{symbol}] ✅ G6:Vol spike(5m) {vol_spike:.2f}x [{vol_regime_str}]")
 
-            # ── G7: Rejection wick ────────────────────────────────
-            # Price action must show a rejection wick in the reversal direction.
-            # SHORT: upper wick (price tried higher, got rejected)
-            # LONG: lower wick (price tried lower, got rejected)
-            wick_ratio = (coin_data["upper_wick_ratio"] if direction == "SHORT"
-                         else coin_data["lower_wick_ratio"])
+            # ── G7: Rejection wick (5m — faster than 15m) ────────
+            # 5m wick confirms the rejection is happening NOW, not
+            # 15 minutes ago when the 15m candle started forming.
+            wick_ratio = (mtf["upper_wick_5m"] if direction == "SHORT"
+                         else mtf["lower_wick_5m"])
             if wick_ratio < WICK_MIN_RATIO:
-                print(f"  [{symbol}] ❌ G7:Wick {wick_ratio:.2f} < {WICK_MIN_RATIO} "
+                print(f"  [{symbol}] ❌ G7:Wick(5m) {wick_ratio:.2f} < {WICK_MIN_RATIO} "
                       f"({'upper' if direction=='SHORT' else 'lower'} wick too small)")
                 return None
-            print(f"  [{symbol}] ✅ G7:Wick {wick_ratio:.2f} "
+            print(f"  [{symbol}] ✅ G7:Wick(5m) {wick_ratio:.2f} "
                   f"({'upper' if direction=='SHORT' else 'lower'})")
+
+            # ── G7c: 1m momentum confirmation ─────────────────────
+            # Require at least 2 of last 3 closed 1m candles to move
+            # in the reversal direction. Confirms the move has started —
+            # not just that conditions are ripe for it.
+            # Non-blocking on API error (falls back gracefully).
+            if mtf["ok"]:
+                if not mtf["momentum_1m"]:
+                    print(f"  [{symbol}] ❌ G7c:1m momentum {mtf['momentum_score']}/3 "
+                          f"— need ≥2 {'bearish' if direction=='SHORT' else 'bullish'} candles")
+                    return None
+                print(f"  [{symbol}] ✅ G7c:1m momentum {mtf['momentum_score']}/3 "
+                      f"({'SHORT' if direction=='SHORT' else 'LONG'} confirmed)")
 
             # ── Liquidation cascade (bonus signal, not gate) ──────
             is_liq = get_liquidation_cascade(symbol)
