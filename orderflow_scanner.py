@@ -1490,11 +1490,8 @@ class Scanner:
             vol_mult_scaled= thresholds["vol_spike_mult"]
             vol_regime_str = thresholds["regime"]
             vol_regime_int = {"LOW":0,"NORMAL":1,"HIGH":2,"EXTREME":3}.get(vol_regime_str,1)
-            if VERBOSE:
-                print(f"  [{symbol}] 📊 Vol regime: {vol_regime_str} "
-                      f"({thresholds['daily_rv_pct']:.2f}%/day) | "
-                      f"OB≥{ob_min_scaled:.2f} ext≥{ext_scaled*100:.2f}% "
-                      f"vol≥{vol_mult_scaled:.2f}x")
+            # Vol regime is logged by get_vol_regime() on each 30min refresh
+            # No need to log it per-coin — would flood Railway with 20 identical lines/cycle
 
             # ── G1: Order book imbalance (vol-scaled) ─────────────
             ob       = get_ob(symbol)
