@@ -1334,23 +1334,39 @@ class Scanner:
                 return None
 
             # ── Per-coin RSI confirmation for cascade ─────────────
-            # BTC RSI ≥70 confirms macro exhaustion but doesn't mean
-            # THIS coin is also extended. Require the coin itself to
-            # show local overbought/oversold before entering.
-            # Threshold slightly looser than normal path (65/35 vs 60/40)
-            # because cascade entries are already higher conviction.
+            # The cascade fast-path is designed for macro liquidation
+            # events where BTC RSI confirms extreme exhaustion. In these
+            # conditions, individual coin 15m RSI lags significantly —
+            # coins need many more candles to compress after a sharp crash.
+            #
+            # Thresholds scale with BTC RSI extremity:
+            #   BTC RSI ≤ 20 (extreme crash):   coin ≤ 50 (just not OB)
+            #   BTC RSI ≤ 25 (severe):           coin ≤ 42
+            #   BTC RSI ≤ 30 (borderline):       coin ≤ 38
+            #   BTC RSI ≥ 80 (extreme pump):     coin ≥ 50 (just not OS)
+            #   BTC RSI ≥ 75 (overbought):       coin ≥ 58
+            #   BTC RSI ≥ 70 (borderline):       coin ≥ 62
             coin_rsi = coin_data.get("rsi", 50.0)
-            CASCADE_COIN_RSI_OB = 65.0
-            CASCADE_COIN_RSI_OS = 35.0
-            if direction == "SHORT" and coin_rsi < CASCADE_COIN_RSI_OB:
-                print(f"  [{symbol}] ❌ CASCADE: Coin RSI {coin_rsi:.0f} < {CASCADE_COIN_RSI_OB:.0f} "
-                      f"— coin not overbought enough")
-                return None
-            if direction == "LONG" and coin_rsi > CASCADE_COIN_RSI_OS:
-                print(f"  [{symbol}] ❌ CASCADE: Coin RSI {coin_rsi:.0f} > {CASCADE_COIN_RSI_OS:.0f} "
-                      f"— coin not oversold enough")
-                return None
-            print(f"  [{symbol}] ✅ CASCADE coin RSI: {coin_rsi:.0f}")
+            btc_rsi  = htf.get("rsi", 50.0)
+
+            if direction == "SHORT":
+                if   btc_rsi >= 80: CASCADE_COIN_RSI_OB = 50.0
+                elif btc_rsi >= 75: CASCADE_COIN_RSI_OB = 58.0
+                else:               CASCADE_COIN_RSI_OB = 62.0
+                if coin_rsi < CASCADE_COIN_RSI_OB:
+                    print(f"  [{symbol}] ❌ CASCADE: Coin RSI {coin_rsi:.0f} < {CASCADE_COIN_RSI_OB:.0f} "
+                          f"— not overbought enough (BTC RSI {btc_rsi:.0f})")
+                    return None
+            else:
+                if   btc_rsi <= 20: CASCADE_COIN_RSI_OS = 50.0
+                elif btc_rsi <= 25: CASCADE_COIN_RSI_OS = 42.0
+                else:               CASCADE_COIN_RSI_OS = 38.0
+                if coin_rsi > CASCADE_COIN_RSI_OS:
+                    print(f"  [{symbol}] ❌ CASCADE: Coin RSI {coin_rsi:.0f} > {CASCADE_COIN_RSI_OS:.0f} "
+                          f"— not oversold enough (BTC RSI {btc_rsi:.0f})")
+                    return None
+            print(f"  [{symbol}] ✅ CASCADE coin RSI: {coin_rsi:.0f} "
+                  f"(BTC RSI {btc_rsi:.0f})")
 
             atr   = coin_data["atr"]
             price = coin_data["close"]
