@@ -1042,23 +1042,32 @@ def load_ml_models():
         base = os.path.dirname(os.path.abspath(__file__))
         for mode in ["long", "short"]:
             paths = [
-                os.path.join(MODELS_DIR, f"live_{mode}_model.pkl"),
-                os.path.join(MODELS_DIR, f"{mode}_model.pkl"),
-                os.path.join(base, "models", f"{mode}_model.pkl"),
+                # live_*_model.pkl = retrained on real signal data — AUC is comparable
+                (os.path.join(MODELS_DIR, f"live_{mode}_model.pkl"), False),
+                # legacy paths = OHLCV historical models — different features, AUC not comparable
+                (os.path.join(MODELS_DIR, f"{mode}_model.pkl"),      True),
+                (os.path.join(base, "models", f"{mode}_model.pkl"),  True),
             ]
-            for p in paths:
+            for p, is_legacy in paths:
                 if os.path.exists(p):
                     with open(p, "rb") as f:
                         d = pickle.load(f)
                     model = d["model"]
                     meta  = d.get("meta", {})
+                    # Tag legacy models — their AUC was computed on OHLCV features
+                    # and cannot be used as a baseline for the live signal model
+                    if is_legacy:
+                        meta = dict(meta)
+                        meta["is_legacy"] = True
+                        meta["auc"]       = 0.0  # zero out so retrain competes vs floor only
                     if mode == "long":
                         _long_model = model; _long_meta = meta
                     else:
                         _short_model = model; _short_meta = meta
                     n   = meta.get("n_trades", meta.get("n_samples", "?"))
-                    auc = meta.get("auc", 0)
-                    print(f"✅ {mode.title()} ML loaded ({n} samples, AUC={auc:.3f})")
+                    auc = d.get("meta", {}).get("auc", 0)
+                    tag = " [LEGACY — OHLCV features]" if is_legacy else " [LIVE]"
+                    print(f"✅ {mode.title()} ML loaded ({n} samples, AUC={auc:.3f}){tag}")
                     break
         if not _long_model and not _short_model:
             print("⚠️  No ML models — scanning without ML filter")
@@ -1113,17 +1122,22 @@ def retrain_ml(db_path, models_dir, mode):
         MIN_AUC_FLOOR       = 0.55   # absolute minimum — below this, never deploy
         MIN_AUC_IMPROVEMENT = 0.02   # must improve by at least 0.02 over current model
 
-        print(f"  [ML] Current AUC: {current_auc:.3f} | New AUC: {auc:.3f} | "
-              f"Improvement: {auc_improvement:+.3f} (need +{MIN_AUC_IMPROVEMENT})")
+        is_legacy = current_meta.get("is_legacy", False)
+        baseline_label = "none (first live model)" if current_auc == 0 else (
+                         "legacy OHLCV — ignored" if is_legacy else f"{current_auc:.3f}")
+        print(f"  [ML] Baseline AUC: {baseline_label} | New AUC: {auc:.3f} | "
+              f"Improvement needed: +{MIN_AUC_IMPROVEMENT}")
 
         if auc < MIN_AUC_FLOOR:
             print(f"  [ML] AUC {auc:.3f} below floor {MIN_AUC_FLOOR} — keeping existing model")
-        elif current_auc > 0 and auc_improvement < MIN_AUC_IMPROVEMENT:
+        elif not is_legacy and current_auc > 0 and auc_improvement < MIN_AUC_IMPROVEMENT:
             print(f"  [ML] Improvement {auc_improvement:+.3f} < {MIN_AUC_IMPROVEMENT} required "
                   f"— keeping existing model (no regression)")
         else:
-            # New model is meaningfully better — deploy it
-            reason = "first model" if current_auc == 0 else f"+{auc_improvement:.3f} improvement"
+            # First live model, or legacy baseline (compare vs floor only),
+            # or genuinely better than current live model
+            reason = ("first live model" if current_auc == 0 or is_legacy
+                      else f"+{auc_improvement:.3f} improvement")
             cal = CalibratedClassifierCV(base_m, cv=5, method="isotonic")
             cal.fit(X, y)
             path = os.path.join(models_dir, f"live_{mode.lower()}_model.pkl")
