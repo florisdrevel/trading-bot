@@ -1436,7 +1436,8 @@ class Scanner:
                 "is_liq_cascade":    1.0,
                 "btc_regime":        float(regime["val"]),
                 "sweep_found":       1.0 if swept else 0.0,
-                "vol_regime":        float(vol_regime_int),
+                "vol_regime":        float({"LOW":0,"NORMAL":1,"HIGH":2,"EXTREME":3}.get(
+                                         get_vol_regime().get("regime","NORMAL"), 1)),
             }
 
             prob  = ml_score(direction, features)
@@ -1715,7 +1716,8 @@ class Scanner:
                 "is_liq_cascade":    1.0 if is_liq else 0.0,
                 "btc_regime":        float(regime["val"]),
                 "sweep_found":       1.0 if swept else 0.0,
-                "vol_regime":        float(vol_regime_int),
+                "vol_regime":        float({"LOW":0,"NORMAL":1,"HIGH":2,"EXTREME":3}.get(
+                                         get_vol_regime().get("regime","NORMAL"), 1)),
             }
 
             prob  = ml_score(direction, features)
