@@ -417,6 +417,8 @@ class ActiveTrade:
     tp2_hit:     bool  = False
     realised_pnl:float = 0.0
     entry_equity:float = 0.0
+    peak_profit_pct: float = 0.0   # software trailing: max favourable excursion seen
+    sw_trail_locked: bool  = False  # True once SW trail has moved SL to break-even
 
     @property
     def hold_side(self) -> str:
@@ -819,15 +821,15 @@ class TradeExecutor:
                         trail_trigger = actual_price - atr_val   # activates 1 ATR below entry
                     trail_trigger = round(trail_trigger, price_place_t)
                     trail_body = {
-                        "symbol":       _bg_symbol(symbol),
-                        "productType":  PRODUCT_TYPE,
-                        "marginCoin":   MARGIN_COIN,
-                        "planType":     "moving_plan",
-                        "triggerPrice": f"{trail_trigger:.{price_place_t}f}",
-                        "triggerType":  "mark_price",
-                        "rangeRate":    "3",
-                        "holdSide":     trail_hold_side,
-                        "size":         f"{qty_runner:.{vol_place_t}f}",
+                        "symbol":        _bg_symbol(symbol),
+                        "productType":   PRODUCT_TYPE,
+                        "marginCoin":    MARGIN_COIN,
+                        "planType":      "moving_plan",
+                        "triggerPrice":  f"{trail_trigger:.{price_place_t}f}",
+                        "triggerType":   "mark_price",
+                        "callbackRatio": "0.0300",   # 3% callback (was "rangeRate" — wrong field)
+                        "holdSide":      trail_hold_side,
+                        "size":          f"{qty_runner:.{vol_place_t}f}",
                     }
                     self.client._request(
                         "POST", "/api/v2/mix/order/place-tpsl-order", body=trail_body)
@@ -850,15 +852,15 @@ class TradeExecutor:
                         trail_trigger = actual_price - atr_val
                     trail_trigger = round(trail_trigger, price_place_t)
                     trail_body = {
-                        "symbol":       _bg_symbol(symbol),
-                        "productType":  PRODUCT_TYPE,
-                        "marginCoin":   MARGIN_COIN,
-                        "planType":     "moving_plan",
-                        "triggerPrice": f"{trail_trigger:.{price_place_t}f}",
-                        "triggerType":  "mark_price",
-                        "rangeRate":    "3",
-                        "holdSide":     trail_hold_side,
-                        "size":         f"{qty:.{vol_place_t}f}",
+                        "symbol":        _bg_symbol(symbol),
+                        "productType":   PRODUCT_TYPE,
+                        "marginCoin":    MARGIN_COIN,
+                        "planType":      "moving_plan",
+                        "triggerPrice":  f"{trail_trigger:.{price_place_t}f}",
+                        "triggerType":   "mark_price",
+                        "callbackRatio": "0.0300",   # 3% callback (was "rangeRate" — wrong field)
+                        "holdSide":      trail_hold_side,
+                        "size":          f"{qty:.{vol_place_t}f}",
                     }
                     self.client._request(
                         "POST", "/api/v2/mix/order/place-tpsl-order", body=trail_body)
@@ -937,6 +939,37 @@ class TradeExecutor:
             if current_price <= 0:
                 current_price = float(pos.get("markPrice") or
                                       pos.get("info", {}).get("markPrice") or 0)
+
+            # ── Software trailing profit lock (safety net for Bitget trail failures) ──
+            # Tracks peak unrealised profit. If trade moves +1.5% in our favour and
+            # then retraces to break-even without Bitget's trailing stop firing,
+            # this catches it and moves SL to break-even independently.
+            if current_price > 0 and not trade.tp1_hit:
+                if trade.direction == "SHORT":
+                    pnl_pct = (trade.entry_price - current_price) / trade.entry_price * 100
+                else:
+                    pnl_pct = (current_price - trade.entry_price) / trade.entry_price * 100
+
+                # Update peak
+                if pnl_pct > trade.peak_profit_pct:
+                    trade.peak_profit_pct = pnl_pct
+                    if pnl_pct >= 1.0:
+                        print(f"  [SW-TRAIL] {trade.symbol}: new peak +{pnl_pct:.2f}%")
+
+                # If we peaked at >= 1.5% profit and have now retraced to <= 0.1% profit,
+                # move SL to break-even — Bitget's trailing stop didn't protect us
+                if (trade.peak_profit_pct >= 1.5
+                        and pnl_pct <= 0.1
+                        and not trade.sw_trail_locked
+                        and trade.sl != trade.entry_price):
+                    trade.sw_trail_locked = True
+                    print(f"  [SW-TRAIL] {trade.symbol}: peak was +{trade.peak_profit_pct:.2f}%, "
+                          f"now +{pnl_pct:.2f}% — moving SL to break-even (Bitget trail fallback)")
+                    tg(f"🛡️ <b>SW Trail Activated — {trade.symbol}</b>\n"
+                       f"Peak profit was +{trade.peak_profit_pct:.1f}%\n"
+                       f"Now at +{pnl_pct:.1f}% — SL moved to break-even\n"
+                       f"<i>Bitget trailing stop fallback</i>")
+                    self._move_sl(trade, trade.entry_price, "SW trail fallback → break-even")
 
             # Notify when trailing stop activates (price crossed TP1)
             if not trade.tp1_hit and current_price > 0 and trade.tp1 > 0:
