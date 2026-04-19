@@ -2584,8 +2584,11 @@ def _q_score(sym_binance: str, df1h: pd.DataFrame, df4h: pd.DataFrame,
         return None
 
     # Build symbol names
-    bitget_sym = sym_binance.replace("USDT", "/USDT")  # BTC/USDT for executor
-    sym_display = sym_binance                            # BTCUSDT for display
+    # sym_binance arrives as ccxt format "BTC/USDT"
+    # sym_display: strip slash → "BTCUSDT" (matches COINS list, used for cooldown key)
+    # bitget_sym:  keep slash → "BTC/USDT" (executor expects this format)
+    sym_display = sym_binance.replace("/", "")           # "BTCUSDT"
+    bitget_sym  = sym_binance                            # "BTC/USDT" — already correct
 
     return {
         "source":    "QUANT",          # tag so Telegram shows it differently
