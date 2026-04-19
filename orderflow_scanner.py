@@ -2183,12 +2183,80 @@ class Scanner:
 # ══════════════════════════════════════════════════════════════════════
 try:
     import pandas as pd
-    import pandas_ta as _pta
     _QUANT_DEPS = True
 except ImportError:
     _QUANT_DEPS = False
-    print(" [QUANT] pandas_ta not installed — quant scanner disabled")
-    print("         Run: pip install pandas pandas_ta")
+    print(" [QUANT] pandas not installed — quant scanner disabled")
+
+# ── Pure numpy/pandas indicator implementations ───────────────────
+# No pandas_ta dependency — runs on Python 3.11 with standard packages
+import numpy as _np
+
+def _ema(s: "pd.Series", n: int) -> "pd.Series":
+    return s.ewm(span=n, adjust=False).mean()
+
+def _sma(s: "pd.Series", n: int) -> "pd.Series":
+    return s.rolling(n).mean()
+
+def _rsi(c: "pd.Series", n: int = 14) -> "pd.Series":
+    delta = c.diff()
+    gain  = delta.clip(lower=0).ewm(com=n-1, adjust=False).mean()
+    loss  = (-delta.clip(upper=0)).ewm(com=n-1, adjust=False).mean()
+    rs    = gain / loss.replace(0, _np.nan)
+    return 100 - (100 / (1 + rs))
+
+def _atr(h: "pd.Series", l: "pd.Series", c: "pd.Series", n: int = 14) -> "pd.Series":
+    tr = _np.maximum(h - l,
+         _np.maximum(_np.abs(h - c.shift(1)),
+                     _np.abs(l - c.shift(1))))
+    return pd.Series(tr, index=c.index).ewm(com=n-1, adjust=False).mean()
+
+def _macd(c: "pd.Series", fast=12, slow=26, sig=9):
+    """Returns (macd_line, signal_line, histogram)"""
+    m = _ema(c, fast) - _ema(c, slow)
+    s = _ema(m, sig)
+    return m, s, m - s
+
+def _stochrsi(c: "pd.Series", n: int = 14, k: int = 3) -> "pd.Series":
+    rsi  = _rsi(c, n)
+    rsi_min = rsi.rolling(n).min()
+    rsi_max = rsi.rolling(n).max()
+    rng = (rsi_max - rsi_min).replace(0, _np.nan)
+    stoch = (rsi - rsi_min) / rng * 100
+    return stoch.rolling(k).mean()  # smoothed %K
+
+def _bbands(c: "pd.Series", n: int = 20, std: float = 2.0):
+    """Returns (upper, lower, pct_b)"""
+    mid   = _sma(c, n)
+    sigma = c.rolling(n).std()
+    upper = mid + std * sigma
+    lower = mid - std * sigma
+    pct_b = (c - lower) / (upper - lower).replace(0, _np.nan)
+    return upper, lower, pct_b
+
+def _obv(c: "pd.Series", v: "pd.Series") -> "pd.Series":
+    sign = _np.sign(c.diff()).fillna(0)
+    return (sign * v).cumsum()
+
+def _adx(h: "pd.Series", l: "pd.Series", c: "pd.Series", n: int = 14):
+    """Returns (adx, +DI, -DI)"""
+    up   = h.diff()
+    down = -l.diff()
+    plus_dm  = _np.where((up > down) & (up > 0), up, 0.0)
+    minus_dm = _np.where((down > up) & (down > 0), down, 0.0)
+    atr_s    = _atr(h, l, c, n)
+    plus_di  = 100 * pd.Series(plus_dm,  index=c.index).ewm(com=n-1, adjust=False).mean() / atr_s
+    minus_di = 100 * pd.Series(minus_dm, index=c.index).ewm(com=n-1, adjust=False).mean() / atr_s
+    dx       = 100 * _np.abs(plus_di - minus_di) / (plus_di + minus_di).replace(0, _np.nan)
+    adx_val  = dx.ewm(com=n-1, adjust=False).mean()
+    return adx_val, plus_di, minus_di
+
+def _keltner(h: "pd.Series", l: "pd.Series", c: "pd.Series",
+             n: int = 20, scalar: float = 1.5):
+    """Returns (upper, lower) Keltner Channel bands."""
+    mid   = _ema(c, n)
+    atr_s = _atr(h, l, c, n)
+    return mid + scalar * atr_s, mid - scalar * atr_s
 
 # Binance exchange for quant scanner (public, no keys)
 try:
@@ -2232,67 +2300,47 @@ def _q_enrich(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     c, h, l, v = df["Close"], df["High"], df["Low"], df["Vol"]
 
-    df["ema20"]  = _pta.ema(c, length=20)
-    df["ema50"]  = _pta.ema(c, length=50)
-    df["ema200"] = _pta.ema(c, length=200)
-    df["rsi"]    = _pta.rsi(c, length=14)
-    df["atr"]    = _pta.atr(h, l, c, length=14)
+    df["ema20"]  = _ema(c, 20)
+    df["ema50"]  = _ema(c, 50)
+    df["ema200"] = _ema(c, 200)
+    df["rsi"]    = _rsi(c, 14)
+    df["atr"]    = _atr(h, l, c, 14)
 
-    macd = _pta.macd(c, fast=12, slow=26, signal=9)
-    if macd is not None:
-        df["macd_h"] = macd[[col for col in macd.columns if col.startswith("MACDh")][0]]
-        df["macd"]   = macd[[col for col in macd.columns if col.startswith("MACD_")][0]]
-        df["macd_s"] = macd[[col for col in macd.columns if col.startswith("MACDs")][0]]
-    else:
-        df["macd_h"] = df["macd"] = df["macd_s"] = 0.0
+    macd_line, macd_sig, macd_hist = _macd(c, 12, 26, 9)
+    df["macd"]   = macd_line
+    df["macd_s"] = macd_sig
+    df["macd_h"] = macd_hist
 
-    stoch = _pta.stochrsi(c, length=14)
-    if stoch is not None:
-        k_cols = [col for col in stoch.columns if col.lower().endswith("k")]
-        df["stoch_k"] = stoch[k_cols[0]] if k_cols else 50.0
-    else:
-        df["stoch_k"] = 50.0
+    df["stoch_k"] = _stochrsi(c, 14)
 
-    bb = _pta.bbands(c, length=20, std=2)
-    if bb is not None:
-        for prefix, out in [("BBU","bb_up"),("BBL","bb_lo"),("BBP","bb_pct")]:
-            cols = [col for col in bb.columns if col.startswith(prefix)]
-            df[out] = bb[cols[0]] if cols else 0.5
-    else:
-        df["bb_up"] = df["bb_lo"] = df["bb_pct"] = 0.5
+    bb_up, bb_lo, bb_pct = _bbands(c, 20, 2.0)
+    df["bb_up"]  = bb_up
+    df["bb_lo"]  = bb_lo
+    df["bb_pct"] = bb_pct
 
-    df["vol_ma20"] = _pta.sma(v, length=20)
+    df["vol_ma20"]  = _sma(v, 20)
     df["vol_ratio"] = v / df["vol_ma20"].replace(0, float("nan"))
 
-    obv = _pta.obv(c, v)
-    df["obv"]     = obv
-    df["obv_ema"] = _pta.ema(obv, length=20)
+    obv_s = _obv(c, v)
+    df["obv"]     = obv_s
+    df["obv_ema"] = _ema(obv_s, 20)
 
-    adx = _pta.adx(h, l, c, length=14)
-    if adx is not None:
-        df["adx"] = adx[[col for col in adx.columns if col.startswith("ADX")][0]]
-        df["dmp"] = adx[[col for col in adx.columns if col.startswith("DMP")][0]]
-        df["dmn"] = adx[[col for col in adx.columns if col.startswith("DMN")][0]]
-    else:
-        df["adx"] = df["dmp"] = df["dmn"] = 0.0
+    adx_val, plus_di, minus_di = _adx(h, l, c, 14)
+    df["adx"] = adx_val
+    df["dmp"] = plus_di
+    df["dmn"] = minus_di
 
-    # TTM squeeze proxy
-    kc = _pta.kc(h, l, c, length=20, scalar=1.5)
-    if kc is not None:
-        ku = [col for col in kc.columns if col.startswith("KCU")]
-        kl = [col for col in kc.columns if col.startswith("KCL")]
-        if ku and kl:
-            df["sq_on"]  = (df["bb_up"] < kc[ku[0]]) & (df["bb_lo"] > kc[kl[0]])
-            df["sq_off"] = ~df["sq_on"]
-        else:
-            df["sq_on"] = False; df["sq_off"] = True
-    else:
-        df["sq_on"] = False; df["sq_off"] = True
+    # TTM squeeze proxy: BB inside Keltner = squeeze ON
+    kc_up, kc_lo = _keltner(h, l, c, 20, 1.5)
+    df["sq_on"]  = (bb_up < kc_up) & (bb_lo > kc_lo)
+    df["sq_off"] = ~df["sq_on"]
 
-    df["bear_engulf"] = (df["Open"].shift(1) < c.shift(1)) & (df["Open"] > c) & \
-                        (df["Open"] > c.shift(1)) & (c < df["Open"].shift(1))
-    df["bull_engulf"] = (df["Open"].shift(1) > c.shift(1)) & (df["Open"] < c) & \
-                        (df["Open"] < c.shift(1)) & (c > df["Open"].shift(1))
+    # Engulfing candles
+    o = df["Open"]
+    df["bear_engulf"] = (o.shift(1) < c.shift(1)) & (o > c) & \
+                        (o > c.shift(1)) & (c < o.shift(1))
+    df["bull_engulf"] = (o.shift(1) > c.shift(1)) & (o < c) & \
+                        (o < c.shift(1)) & (c > o.shift(1))
     return df
 
 
