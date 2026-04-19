@@ -2074,6 +2074,7 @@ class Scanner:
 
         threading.Thread(target=self._track_outcomes, daemon=True).start()
         threading.Thread(target=_scan_liquidations_loop, daemon=True).start()
+        threading.Thread(target=self._quant_scan_loop, daemon=True).start()
 
         bal = "unknown"
         try:
@@ -2167,6 +2168,575 @@ class Scanner:
                 import traceback
                 print(f"[ERROR] {e}\n{traceback.format_exc()}")
                 time.sleep(15)
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  QUANT SCANNER — continuation / trend-following strategy
+#  Runs as a background thread inside Scanner.
+#  Uses Binance public OHLCV (no Bitget needed for data).
+#  Fires signals through the same executor as the reversal bot.
+#
+#  Strategy: multi-timeframe indicator confluence (EMA, RSI, MACD,
+#  Stoch, BB, ADX, OBV, squeeze) + SMC (FVG, sweep, OB) + HTF bias.
+#  Complementary to the reversal bot — catches trending continuation
+#  moves while the reversal bot catches exhaustion/reversal entries.
+# ══════════════════════════════════════════════════════════════════════
+try:
+    import pandas as pd
+    import pandas_ta as _pta
+    _QUANT_DEPS = True
+except ImportError:
+    _QUANT_DEPS = False
+    print(" [QUANT] pandas_ta not installed — quant scanner disabled")
+    print("         Run: pip install pandas pandas_ta")
+
+# Binance exchange for quant scanner (public, no keys)
+try:
+    _qex = ccxt.binance({"enableRateLimit": True, "timeout": 30_000})
+    _qex_lock = threading.Lock()
+    _qex_available = True
+except Exception:
+    _qex_available = False
+
+_q_ohlcv_cache: dict = {}
+_Q_HTF_TTL = {"4h": 240, "1d": 1800}
+
+
+def _q_fetch(symbol: str, tf: str, limit: int):
+    """Thread-safe OHLCV fetch for quant scanner with HTF caching."""
+    ttl = _Q_HTF_TTL.get(tf, 0)
+    key = (symbol, tf)
+    if ttl > 0:
+        cached = _q_ohlcv_cache.get(key)
+        if cached and (time.time() - cached[1]) < ttl:
+            return cached[0]
+    try:
+        with _qex_lock:
+            raw = _qex.fetch_ohlcv(symbol, tf, limit=limit)
+        if len(raw) < 50:
+            return None
+        df = pd.DataFrame(raw, columns=["ts","Open","High","Low","Close","Vol"])
+        df["ts"] = pd.to_datetime(df["ts"], unit="ms")
+        df.set_index("ts", inplace=True)
+        df = df.astype(float)
+        if ttl > 0:
+            _q_ohlcv_cache[key] = (df, time.time())
+        return df
+    except Exception as e:
+        print(f" [QUANT] fetch {symbol} {tf}: {e}")
+        return None
+
+
+def _q_enrich(df: pd.DataFrame) -> pd.DataFrame:
+    """Add all technical indicators needed for quant scoring."""
+    df = df.copy()
+    c, h, l, v = df["Close"], df["High"], df["Low"], df["Vol"]
+
+    df["ema20"]  = _pta.ema(c, length=20)
+    df["ema50"]  = _pta.ema(c, length=50)
+    df["ema200"] = _pta.ema(c, length=200)
+    df["rsi"]    = _pta.rsi(c, length=14)
+    df["atr"]    = _pta.atr(h, l, c, length=14)
+
+    macd = _pta.macd(c, fast=12, slow=26, signal=9)
+    if macd is not None:
+        df["macd_h"] = macd[[col for col in macd.columns if col.startswith("MACDh")][0]]
+        df["macd"]   = macd[[col for col in macd.columns if col.startswith("MACD_")][0]]
+        df["macd_s"] = macd[[col for col in macd.columns if col.startswith("MACDs")][0]]
+    else:
+        df["macd_h"] = df["macd"] = df["macd_s"] = 0.0
+
+    stoch = _pta.stochrsi(c, length=14)
+    if stoch is not None:
+        k_cols = [col for col in stoch.columns if col.lower().endswith("k")]
+        df["stoch_k"] = stoch[k_cols[0]] if k_cols else 50.0
+    else:
+        df["stoch_k"] = 50.0
+
+    bb = _pta.bbands(c, length=20, std=2)
+    if bb is not None:
+        for prefix, out in [("BBU","bb_up"),("BBL","bb_lo"),("BBP","bb_pct")]:
+            cols = [col for col in bb.columns if col.startswith(prefix)]
+            df[out] = bb[cols[0]] if cols else 0.5
+    else:
+        df["bb_up"] = df["bb_lo"] = df["bb_pct"] = 0.5
+
+    df["vol_ma20"] = _pta.sma(v, length=20)
+    df["vol_ratio"] = v / df["vol_ma20"].replace(0, float("nan"))
+
+    obv = _pta.obv(c, v)
+    df["obv"]     = obv
+    df["obv_ema"] = _pta.ema(obv, length=20)
+
+    adx = _pta.adx(h, l, c, length=14)
+    if adx is not None:
+        df["adx"] = adx[[col for col in adx.columns if col.startswith("ADX")][0]]
+        df["dmp"] = adx[[col for col in adx.columns if col.startswith("DMP")][0]]
+        df["dmn"] = adx[[col for col in adx.columns if col.startswith("DMN")][0]]
+    else:
+        df["adx"] = df["dmp"] = df["dmn"] = 0.0
+
+    # TTM squeeze proxy
+    kc = _pta.kc(h, l, c, length=20, scalar=1.5)
+    if kc is not None:
+        ku = [col for col in kc.columns if col.startswith("KCU")]
+        kl = [col for col in kc.columns if col.startswith("KCL")]
+        if ku and kl:
+            df["sq_on"]  = (df["bb_up"] < kc[ku[0]]) & (df["bb_lo"] > kc[kl[0]])
+            df["sq_off"] = ~df["sq_on"]
+        else:
+            df["sq_on"] = False; df["sq_off"] = True
+    else:
+        df["sq_on"] = False; df["sq_off"] = True
+
+    df["bear_engulf"] = (df["Open"].shift(1) < c.shift(1)) & (df["Open"] > c) & \
+                        (df["Open"] > c.shift(1)) & (c < df["Open"].shift(1))
+    df["bull_engulf"] = (df["Open"].shift(1) > c.shift(1)) & (df["Open"] < c) & \
+                        (df["Open"] < c.shift(1)) & (c > df["Open"].shift(1))
+    return df
+
+
+def _q_fractal_highs(df, n=2):
+    data = df["High"].values[-100:]
+    out = []
+    for i in range(n, len(data) - n):
+        if all(data[i] > data[i-j] for j in range(1, n+1)) \
+                and all(data[i] > data[i+j] for j in range(1, n+1)):
+            out.append(float(data[i]))
+    return sorted(set(out))
+
+
+def _q_fractal_lows(df, n=2):
+    data = df["Low"].values[-100:]
+    out = []
+    for i in range(n, len(data) - n):
+        if all(data[i] < data[i-j] for j in range(1, n+1)) \
+                and all(data[i] < data[i+j] for j in range(1, n+1)):
+            out.append(float(data[i]))
+    return sorted(set(out))
+
+
+def _q_liq_sweep(df, lookback=15):
+    """Detect liquidity sweep on last candle."""
+    if len(df) < lookback + 2:
+        return None
+    recent     = df.iloc[-(lookback + 1):-1]
+    last       = df.iloc[-1]
+    swing_high = float(recent["High"].max())
+    swing_low  = float(recent["Low"].min())
+    hi, lo, cl = float(last["High"]), float(last["Low"]), float(last["Close"])
+    if hi > swing_high and cl < swing_high and (hi - swing_high) / swing_high * 100 > 0.05:
+        return {"type": "BEAR_SWEEP", "wick_pct": round((hi - swing_high) / swing_high * 100, 3)}
+    if lo < swing_low  and cl > swing_low  and (swing_low - lo)  / swing_low  * 100 > 0.05:
+        return {"type": "BULL_SWEEP", "wick_pct": round((swing_low - lo) / swing_low * 100, 3)}
+    return None
+
+
+# Global HTF bias cache for quant scanner (re-uses BTC 4h from Binance)
+_q_htf_cache: dict = {"bias": "NEUTRAL", "ts": 0.0}
+_Q_HTF_BIAS_TTL = 14400  # 4h
+
+
+def _q_get_htf_bias() -> str:
+    """
+    BTC 4h swing structure. Returns 'LONG', 'SHORT', or 'NEUTRAL'.
+    Re-checks every 4h. Quant scanner only takes trades WITH this bias.
+    """
+    global _q_htf_cache
+    if time.time() - _q_htf_cache["ts"] < _Q_HTF_BIAS_TTL:
+        return _q_htf_cache["bias"]
+    try:
+        df = _q_fetch("BTC/USDT", "4h", 60)
+        if df is None or len(df) < 30:
+            return "NEUTRAL"
+        highs = df["High"].values
+        lows  = df["Low"].values
+        swing_highs, swing_lows = [], []
+        for i in range(3, len(highs) - 1):
+            if highs[i] > highs[i-1] and highs[i] > highs[i-2] and highs[i] > highs[i+1]:
+                swing_highs.append(float(highs[i]))
+            if lows[i] < lows[i-1] and lows[i] < lows[i-2] and lows[i] < lows[i+1]:
+                swing_lows.append(float(lows[i]))
+        if len(swing_highs) < 2 or len(swing_lows) < 2:
+            return "NEUTRAL"
+        sh = swing_highs[-3:] if len(swing_highs) >= 3 else swing_highs
+        sl = swing_lows[-3:]  if len(swing_lows)  >= 3 else swing_lows
+        hh = all(sh[i] > sh[i-1] for i in range(1, len(sh)))
+        hl = all(sl[i] > sl[i-1] for i in range(1, len(sl)))
+        lh = all(sh[i] < sh[i-1] for i in range(1, len(sh)))
+        ll = all(sl[i] < sl[i-1] for i in range(1, len(sl)))
+        if hh and hl:   bias = "LONG"
+        elif lh and ll: bias = "SHORT"
+        elif hh or hl:  bias = "LONG"
+        elif lh or ll:  bias = "SHORT"
+        else:           bias = "NEUTRAL"
+        _q_htf_cache = {"bias": bias, "ts": time.time()}
+        print(f" [QUANT] HTF bias: {bias}")
+        return bias
+    except Exception as e:
+        print(f" [QUANT] HTF bias error: {e}")
+        return "NEUTRAL"
+
+
+def _q_score(sym_binance: str, df1h: pd.DataFrame, df4h: pd.DataFrame,
+             df1d: pd.DataFrame) -> dict | None:
+    """
+    Score a symbol using multi-timeframe confluence.
+    Returns signal dict compatible with _fire_quant(), or None.
+
+    Scoring gates:
+      Trend (EMA200 1h+4h, EMA50 daily)  → establishes direction
+      Momentum (RSI, MACD, StochRSI)     → confirms move
+      Volume (OBV, vol spike)             → real money behind move
+      Structure (ADX, BB, squeeze)        → trend quality
+      SMC (sweep bonus)                   → entry timing
+
+    MIN_SCORE for quant signals = 6.5 (same threshold as reversal bot).
+    """
+    _f = lambda v, d=0.0: d if v is None or (isinstance(v, float) and v != v) else float(v)
+    _b = lambda v: bool(v) if v is not None else False
+
+    r1 = df1h.iloc[-1]
+    r4 = df4h.iloc[-1]
+    rd = df1d.iloc[-1]
+
+    price = _f(r1["Close"])
+    if price <= 0:
+        return None
+
+    long_pts = 0.0; short_pts = 0.0
+    long_conf = 0;  short_conf = 0
+    reasons_l = []; reasons_s = []
+
+    # ── Trend gates (max ~4.5 pts) ──────────────────────────────
+    ema200_1h = _f(r1.get("ema200")); ema200_4h = _f(r4.get("ema200"))
+    ema50_1d  = _f(rd.get("ema50"));  ema20_1h  = _f(r1.get("ema20"))
+    ema50_1h  = _f(r1.get("ema50"))
+
+    if ema200_1h > 0:
+        if price > ema200_1h: long_pts += 0.8;  reasons_l.append("Price > EMA200(1h)")
+        else:                  short_pts += 0.8;  reasons_s.append("Price < EMA200(1h)")
+    if ema200_4h > 0:
+        if price > ema200_4h: long_pts += 1.4;  reasons_l.append("Price > EMA200(4h)")
+        else:                  short_pts += 1.4;  reasons_s.append("Price < EMA200(4h)")
+    if ema50_1d > 0:
+        if price > ema50_1d:  long_pts += 1.6;  reasons_l.append("Price > EMA50(Daily)")
+        else:                  short_pts += 1.6;  reasons_s.append("Price < EMA50(Daily)")
+    if ema20_1h > 0 and ema50_1h > 0:
+        if ema20_1h > ema50_1h: long_pts += 0.5; reasons_l.append("EMA20 > EMA50(1h)")
+        else:                    short_pts += 0.5; reasons_s.append("EMA20 < EMA50(1h)")
+
+    # ── Momentum / Confirmation gates ──────────────────────────
+    rsi1h = _f(r1.get("rsi"), 50.0); rsi4h = _f(r4.get("rsi"), 50.0)
+    if rsi1h > 50 and rsi4h > 50:
+        long_pts += 0.8;  long_conf += 1;  reasons_l.append(f"RSI bullish {rsi1h:.0f}")
+    elif rsi1h < 50 and rsi4h < 50:
+        short_pts += 0.8; short_conf += 1; reasons_s.append(f"RSI bearish {rsi1h:.0f}")
+    if rsi1h < 38:
+        long_pts += 0.5;  long_conf += 1;  reasons_l.append(f"RSI oversold {rsi1h:.0f}")
+    elif rsi1h > 62:
+        short_pts += 0.5; short_conf += 1; reasons_s.append(f"RSI overbought {rsi1h:.0f}")
+
+    mh1 = _f(r1.get("macd_h")); mc1 = _f(r1.get("macd")); ms1 = _f(r1.get("macd_s"))
+    mh4 = _f(r4.get("macd_h"))
+    if mh1 > 0 and mc1 > ms1:
+        long_pts += 0.7;  long_conf += 1;  reasons_l.append("MACD crossover bullish")
+    elif mh1 < 0 and mc1 < ms1:
+        short_pts += 0.7; short_conf += 1; reasons_s.append("MACD crossover bearish")
+    if mh4 > 0:
+        long_pts += 0.4;  long_conf += 1;  reasons_l.append("MACD hist+(4h)")
+    elif mh4 < 0:
+        short_pts += 0.4; short_conf += 1; reasons_s.append("MACD hist-(4h)")
+
+    sk = _f(r1.get("stoch_k"), 50.0)
+    if 20 < sk < 80:
+        # rising stoch = bullish, falling = bearish (compare to prev)
+        sk_prev = _f(df1h.iloc[-2].get("stoch_k"), 50.0) if len(df1h) > 1 else 50.0
+        if sk > sk_prev:
+            long_pts += 0.6;  long_conf += 1;  reasons_l.append(f"StochRSI rising {sk:.0f}")
+        else:
+            short_pts += 0.6; short_conf += 1; reasons_s.append(f"StochRSI falling {sk:.0f}")
+
+    # ── Volume / OBV ────────────────────────────────────────────
+    vr = _f(r1.get("vol_ratio"), 1.0)
+    if vr > 1.4:
+        long_pts += 0.4;  short_pts += 0.4
+        long_conf += 1;   short_conf += 1
+        reasons_l.append(f"Vol spike {vr:.1f}x"); reasons_s.append(f"Vol spike {vr:.1f}x")
+
+    obv_v = _f(r1.get("obv")); obv_e = _f(r1.get("obv_ema"))
+    if obv_e != 0:
+        if obv_v > obv_e:
+            long_pts += 0.7;  long_conf += 1;  reasons_l.append("OBV trending up")
+        else:
+            short_pts += 0.7; short_conf += 1; reasons_s.append("OBV trending down")
+
+    # ── ADX / BB / Squeeze ──────────────────────────────────────
+    adx_v = _f(r1.get("adx")); dmp = _f(r1.get("dmp")); dmn = _f(r1.get("dmn"))
+    if adx_v > 20:
+        if dmp > dmn:
+            long_pts += 0.6;  long_conf += 1;  reasons_l.append(f"ADX {adx_v:.0f} +DI dominant")
+        else:
+            short_pts += 0.6; short_conf += 1; reasons_s.append(f"ADX {adx_v:.0f} -DI dominant")
+
+    bb_pct = _f(r1.get("bb_pct"), 0.5)
+    if bb_pct < 0.2:
+        long_pts += 0.6;  long_conf += 1;  reasons_l.append(f"BB oversold {bb_pct:.2f}")
+    elif bb_pct > 0.8:
+        short_pts += 0.6; short_conf += 1; reasons_s.append(f"BB overbought {bb_pct:.2f}")
+
+    sq_prev = _b(df1h.iloc[-2].get("sq_on")) if len(df1h) > 1 else False
+    sq_now  = _b(r1.get("sq_off"))
+    if sq_now and sq_prev:  # squeeze just released
+        if mh1 > 0:
+            long_pts += 1.2;  long_conf += 1;  reasons_l.append("Squeeze released LONG")
+        else:
+            short_pts += 1.2; short_conf += 1; reasons_s.append("Squeeze released SHORT")
+
+    if _b(r1.get("bull_engulf")):
+        long_pts += 0.5;  long_conf += 1;  reasons_l.append("Bull engulfing")
+    if _b(r1.get("bear_engulf")):
+        short_pts += 0.5; short_conf += 1; reasons_s.append("Bear engulfing")
+
+    # ── Direction decision ───────────────────────────────────────
+    if long_pts >= short_pts:
+        direction = "LONG"; raw = long_pts; confirms = long_conf; reasons = reasons_l
+    else:
+        direction = "SHORT"; raw = short_pts; confirms = short_conf; reasons = reasons_s
+
+    # Need at least 2 confirmation indicators
+    if confirms < 2:
+        return None
+
+    # Normalise to 0–10
+    TRUE_MAX = 11.9
+    score = round(min(raw / TRUE_MAX * 10, 10.0), 2)
+    if score < 6.5:
+        return None
+
+    # ── HTF bias filter — only trade WITH the structure ─────────
+    htf_bias = _q_get_htf_bias()
+    # LONG bot: take LONG signals only (bias must be LONG or NEUTRAL)
+    # SHORT bot: take SHORT signals only (bias must be SHORT)
+    if MODE == "LONG"  and direction != "LONG":  return None
+    if MODE == "SHORT" and direction != "SHORT": return None
+    if htf_bias == "SHORT" and direction == "LONG":  return None
+    if htf_bias == "LONG"  and direction == "SHORT": return None
+    if htf_bias == "NEUTRAL" and direction == "SHORT": return None
+
+    # ── Momentum filter: price must be moving our way ────────────
+    if len(df1h) >= 3:
+        c1 = float(df1h["Close"].iloc[-1])
+        c2 = float(df1h["Close"].iloc[-2])
+        c3 = float(df1h["Close"].iloc[-3])
+        if direction == "LONG"  and not (c1 > c2 or c2 > c3): return None
+        if direction == "SHORT" and not (c1 < c2 or c2 < c3): return None
+
+    # ── SMC sweep bonus ─────────────────────────────────────────
+    sweep = _q_liq_sweep(df1h, lookback=15)
+    sweep_bonus = 0.0
+    sweep_desc  = ""
+    if sweep:
+        if direction == "LONG"  and sweep["type"] == "BULL_SWEEP":
+            sweep_bonus = 1.2; sweep_desc = f"⚡ Liq sweep LONG ({sweep['wick_pct']}%)"
+        elif direction == "SHORT" and sweep["type"] == "BEAR_SWEEP":
+            sweep_bonus = 1.2; sweep_desc = f"⚡ Liq sweep SHORT ({sweep['wick_pct']}%)"
+    score = round(min(score + sweep_bonus, 10.0), 2)
+    if sweep_desc:
+        reasons.insert(0, sweep_desc)
+
+    # ── ATR-based levels ────────────────────────────────────────
+    atr = _f(r1.get("atr"))
+    if atr <= 0:
+        atr = price * 0.012
+
+    SL_M  = 1.5; TP1_M = 1.0; TP2_M = 3.5; TP3_M = 5.0
+    MIN_SL_PCT = 0.02
+
+    if direction == "LONG":
+        sl  = round(max(price - atr * SL_M,  price * (1 - MIN_SL_PCT)), 8)
+        tp1 = round(price + atr * TP1_M, 8)
+        tp2 = round(price + atr * TP2_M, 8)
+        tp3 = round(price + atr * TP3_M, 8)
+    else:
+        sl  = round(min(price + atr * SL_M,  price * (1 + MIN_SL_PCT)), 8)
+        tp1 = round(price - atr * TP1_M, 8)
+        tp2 = round(price - atr * TP2_M, 8)
+        tp3 = round(price - atr * TP3_M, 8)
+
+    # ── Structure-anchored TP2 (fractal swing) ──────────────────
+    risk = abs(price - sl)
+    swing_highs = _q_fractal_highs(df1h, n=2)
+    swing_lows  = _q_fractal_lows(df1h,  n=2)
+    if direction == "LONG" and swing_highs:
+        for sh in sorted([h for h in swing_highs if h > price * 1.003]):
+            if risk > 0 and (sh - price) / risk >= 1.5:
+                tp2 = round(sh, 8); tp3 = round(sh * 1.015, 8)
+                reasons.append("🎯 TP = fractal resistance"); break
+    elif direction == "SHORT" and swing_lows:
+        for sl_sw in sorted([l for l in swing_lows if l < price * 0.997], reverse=True):
+            if risk > 0 and (price - sl_sw) / risk >= 1.5:
+                tp2 = round(sl_sw, 8); tp3 = round(sl_sw * 0.985, 8)
+                reasons.append("🎯 TP = fractal support"); break
+
+    rr = round(abs(tp2 - price) / risk, 2) if risk > 0 else 0
+    if rr < 2.0:
+        return None
+
+    # Build symbol names
+    bitget_sym = sym_binance.replace("USDT", "/USDT")  # BTC/USDT for executor
+    sym_display = sym_binance                            # BTCUSDT for display
+
+    return {
+        "source":    "QUANT",          # tag so Telegram shows it differently
+        "symbol":    sym_display,
+        "ex_symbol": bitget_sym,
+        "direction": direction,
+        "entry":     price,
+        "sl":        sl,
+        "tp1":       tp1,
+        "tp2":       tp2,
+        "tp3":       tp3,
+        "atr":       round(atr, 8),
+        "score":     score,
+        "rr":        rr,
+        "sl_pct":    abs(price - sl) / price,
+        "tp_pct":    abs(tp2 - price) / price,
+        "reasons":   reasons[:5],
+        "rsi":       round(rsi1h, 1),
+        "adx":       round(adx_v, 1),
+        "vol_ratio": round(vr, 2),
+        "htf_bias":  htf_bias,
+        "has_sweep": bool(sweep_bonus > 0),
+    }
+
+
+# Quant scanner coin list: same 20 coins as reversal bot
+# using Binance symbol format (no slash) for OHLCV fetching
+_QUANT_COINS = [c.replace("USDT", "/USDT") for c in COINS]
+_QUANT_COOLDOWNS: dict = {}   # sym -> last_fired timestamp
+_QUANT_COOLDOWN_S = 14400     # 4h per coin — continuation signals are slower
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  Scanner class additions — methods added after class definition
+# ─────────────────────────────────────────────────────────────────────
+def _fire_quant(self, sig: dict):
+    """
+    Send a quant (continuation) signal to Telegram and executor.
+    Mirrors _fire() but with a TREND label so you know which strategy fired.
+    """
+    _QUANT_COOLDOWNS[sig["symbol"]] = time.time()
+
+    rr      = sig["rr"]
+    sl_pct  = sig["sl_pct"] * 100
+    tp_pct  = sig["tp_pct"] * 100
+    reasons = " · ".join(sig["reasons"][:4])
+    sweep_tag = " 🎯 SWEEP" if sig["has_sweep"] else ""
+    score_tag = f"score={sig['score']}/10"
+
+    tg(
+        f"{BOT_NAME} 📈 <b>TREND {sig['direction']} — {sig['symbol']}</b>{sweep_tag}\n\n"
+        f"Entry  <b>${sig['entry']:.6g}</b>\n"
+        f"🛑 SL   ${sig['sl']:.6g}  (-{sl_pct:.2f}%)\n"
+        f"🎯 TP   ${sig['tp2']:.6g}  (+{tp_pct:.2f}%)  R/R {rr}x\n\n"
+        f"HTF: {sig['htf_bias']} | RSI: {sig['rsi']:.0f} | "
+        f"ADX: {sig['adx']:.0f} | {score_tag}\n"
+        f"<i>{reasons}</i>"
+    )
+
+    print(f"  📈 QUANT {sig['direction']} {sig['symbol']} "
+          f"score={sig['score']} rr={rr}x{'  SWEEP' if sig['has_sweep'] else ''}")
+
+    if self.executor:
+        try:
+            self.executor.on_signal(Signal(
+                symbol    = sig["ex_symbol"],
+                direction = sig["direction"],
+                entry     = sig["entry"],
+                sl        = sig["sl"],
+                tp1       = sig["tp1"],
+                tp2       = sig["tp2"],
+                tp3       = sig["tp3"],
+                atr       = sig["atr"],
+                score     = sig["score"],
+                rr        = sig["rr"],
+                regime    = "TRENDING",
+                reasons   = sig["reasons"],
+            ))
+        except Exception as e:
+            print(f"  [QUANT] Executor error: {e}")
+
+
+def _quant_scan_loop(self):
+    """
+    Background thread — scans all 20 coins every 5 minutes using the
+    quant (continuation) strategy. Completely independent of the reversal
+    bot's main loop. Both strategies share the same executor and position
+    limits — executor's on_signal() enforces the 5-position hard cap.
+    """
+    if not _QUANT_DEPS or not _qex_available:
+        print(" [QUANT] Dependencies missing — quant scan disabled")
+        return
+
+    print(" [QUANT] Quant scanner thread started")
+    tg(f"{BOT_NAME} 📡 Quant continuation scanner active\n"
+       f"Strategy: EMA+RSI+MACD+OBV+ADX+SMC sweep\n"
+       f"Cooldown: 4h/coin | Min score: 6.5 | R/R: ≥2.0")
+
+    while True:
+        try:
+            found = 0
+            htf_bias = _q_get_htf_bias()
+
+            # Skip entirely if bias conflicts with this bot's direction
+            if MODE == "LONG"  and htf_bias == "SHORT":
+                print(f" [QUANT] HTF SHORT bias — LONG bot skipping scan")
+                time.sleep(300)
+                continue
+            if MODE == "SHORT" and htf_bias in ("LONG", "NEUTRAL"):
+                print(f" [QUANT] HTF {htf_bias} bias — SHORT bot skipping scan")
+                time.sleep(300)
+                continue
+
+            for sym in _QUANT_COINS:
+                # Per-coin cooldown — don't spam the same continuation trade
+                last_fired = _QUANT_COOLDOWNS.get(sym.replace("/USDT","USDT"), 0)
+                if time.time() - last_fired < _QUANT_COOLDOWN_S:
+                    continue
+
+                try:
+                    df1h = _q_fetch(sym, "1h", 200)
+                    df4h = _q_fetch(sym, "4h", 150)
+                    df1d = _q_fetch(sym, "1d", 100)
+                    if df1h is None or df4h is None or df1d is None:
+                        continue
+
+                    df1h = _q_enrich(df1h)
+                    df4h = _q_enrich(df4h)
+                    df1d = _q_enrich(df1d)
+
+                    sig = _q_score(sym, df1h, df4h, df1d)
+                    if sig:
+                        _fire_quant(self, sig)
+                        found += 1
+
+                except Exception as e:
+                    print(f" [QUANT] {sym} error: {e}")
+
+                time.sleep(1.0)  # gentle rate limit between coins
+
+            print(f" [QUANT] Scan complete — {found} signals fired")
+            time.sleep(300)   # 5 min between full sweeps
+
+        except Exception as e:
+            print(f" [QUANT] Loop error: {e}")
+            time.sleep(60)
+
+
+# Monkey-patch methods onto Scanner class
+Scanner._fire_quant    = _fire_quant
+Scanner._quant_scan_loop = _quant_scan_loop
 
 
 if __name__ == "__main__":
