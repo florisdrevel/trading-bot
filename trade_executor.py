@@ -812,12 +812,18 @@ class TradeExecutor:
             close_side = "sell" if direction == "LONG" else "buy"
             trail_hold_side = "buy" if direction == "LONG" else "sell"
             atr_val = sig.atr if sig.atr > 0 else actual_price * 0.008
+            # Ensure trigger is at least 0.5% from entry (Bitget rejects if gap too small)
+            min_gap = actual_price * 0.005
+            atr_val = max(atr_val, min_gap)
             trail_qty = qty_runner if can_split else qty
 
             if direction == "LONG":
                 trail_trigger = round(actual_price + atr_val, price_place_t)
             else:
                 trail_trigger = round(actual_price - atr_val, price_place_t)
+            print(f"  [EX] Trail trigger: {_fp(trail_trigger)} "
+                  f"({'above' if direction == 'LONG' else 'below'} entry {_fp(actual_price)}, "
+                  f"gap={atr_val/actual_price*100:.2f}%)")
 
             # ── Step 4a: Fixed TP1 limit order (50% of position) ─────────────
             if can_split:
@@ -836,18 +842,18 @@ class TradeExecutor:
 
             # ── Step 4b: Trailing stop (runner or full position) ─────────────
             # Uses moving_plan on Bitget. triggerPrice = entry ± 1 ATR (activation gate).
-            # callbackRatio = 0.03 = 3% from peak once activated.
-            # NOTE: rangeRate is NOT a valid Bitget v2 field — must use callbackRatio.
+            # rangeRate = callback percent as plain integer string "1"–"10".
+            # "3" = 3% callback from peak. Bitget error 40812 fires if value or format wrong.
             trail_body = {
-                "symbol":        _bg_symbol(symbol),
-                "productType":   PRODUCT_TYPE,
-                "marginCoin":    MARGIN_COIN,
-                "planType":      "moving_plan",
-                "triggerPrice":  f"{trail_trigger:.{price_place_t}f}",
-                "triggerType":   "mark_price",
-                "callbackRatio": "0.0300",
-                "holdSide":      trail_hold_side,
-                "size":          f"{trail_qty:.{vol_place_t}f}",
+                "symbol":       _bg_symbol(symbol),
+                "productType":  PRODUCT_TYPE,
+                "marginCoin":   MARGIN_COIN,
+                "planType":     "moving_plan",
+                "triggerPrice": f"{trail_trigger:.{price_place_t}f}",
+                "triggerType":  "mark_price",
+                "rangeRate":    "3",
+                "holdSide":     trail_hold_side,
+                "size":         f"{trail_qty:.{vol_place_t}f}",
             }
             trail_placed = False
             for _t_attempt in range(3):
@@ -1091,15 +1097,15 @@ class TradeExecutor:
         except Exception:
             size_str  = str(round(rem_size, 2))
         body = {
-            "symbol":        sym,
-            "productType":   PRODUCT_TYPE,
-            "marginCoin":    MARGIN_COIN,
-            "planType":      "moving_plan",
-            "triggerPrice":  _fmt_price(current_price),
-            "triggerType":   "mark_price",
-            "callbackRatio": f"{callback_pct / 100:.4f}",
-            "holdSide":      hold_side,
-            "size":          size_str,
+            "symbol":       sym,
+            "productType":  PRODUCT_TYPE,
+            "marginCoin":   MARGIN_COIN,
+            "planType":     "moving_plan",
+            "triggerPrice": _fmt_price(current_price),
+            "triggerType":  "mark_price",
+            "rangeRate":    str(round(callback_pct)),   # plain percent string e.g. "3", not decimal
+            "holdSide":     hold_side,
+            "size":         size_str,
         }
         print(f"  [EX] Placing trailing stop: {callback_pct}% callback on {sym} size={size_str}")
         self.client._request("POST", "/api/v2/mix/order/place-tpsl-order", body=body)
