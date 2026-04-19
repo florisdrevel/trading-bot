@@ -5,3 +5,4 @@ python-dotenv
 numpy
 xgboost
 scikit-learn
+pandas_ta
