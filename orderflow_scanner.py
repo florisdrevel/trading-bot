@@ -2258,13 +2258,22 @@ def _keltner(h: "pd.Series", l: "pd.Series", c: "pd.Series",
     atr_s = _atr(h, l, c, n)
     return mid + scalar * atr_s, mid - scalar * atr_s
 
-# Binance exchange for quant scanner (public, no keys)
+# Exchange for quant scanner OHLCV (Bitget swap — Binance is geo-blocked on Railway).
 try:
-    _qex = ccxt.binance({"enableRateLimit": True, "timeout": 30_000})
+    _qex = ccxt.bitget({
+        "enableRateLimit": True,
+        "options": {"defaultType": "swap"},
+        "timeout": 30_000,
+    })
     _qex_lock = threading.Lock()
     _qex_available = True
 except Exception:
     _qex_available = False
+
+
+def _q_to_swap(symbol: str) -> str:
+    """Convert 'BTC/USDT' → 'BTC/USDT:USDT' for Bitget perpetual swap."""
+    return symbol if ":" in symbol else f"{symbol}:USDT"
 
 _q_ohlcv_cache: dict = {}
 _Q_HTF_TTL = {"4h": 240, "1d": 1800}
@@ -2280,7 +2289,7 @@ def _q_fetch(symbol: str, tf: str, limit: int):
             return cached[0]
     try:
         with _qex_lock:
-            raw = _qex.fetch_ohlcv(symbol, tf, limit=limit)
+            raw = _qex.fetch_ohlcv(_q_to_swap(symbol), tf, limit=limit)
         if len(raw) < 50:
             return None
         df = pd.DataFrame(raw, columns=["ts","Open","High","Low","Close","Vol"])
