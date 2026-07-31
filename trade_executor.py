@@ -78,6 +78,12 @@ TP1_CLOSE_PCT      = 0.50   # close 50% at fixed TP1 (+1.6%)
 TP2_CLOSE_PCT      = 0.50   # runner: remaining 50% on trailing stop
 TP3_CLOSE_PCT      = 0.40
 
+# Software trailing stop (runner, post-TP1). Bitget's moving_plan trailing
+# orders were unreliable, so the bot manages the trail itself: every monitor
+# cycle it tracks the best favourable price and ratchets the SL order up
+# (LONG) / down (SHORT) once the improvement clears SW_TRAIL_MIN_STEP_PCT.
+SW_TRAIL_MIN_STEP_PCT = 0.0015   # 0.15% minimum improvement before re-placing SL
+
 MONITOR_INTERVAL   = 10
 ORDER_TIMEOUT      = 30
 MAX_RETRIES        = 3
@@ -414,11 +420,12 @@ class ActiveTrade:
     tp1_order_id:str   = ""
     tp2_order_id:str   = ""
     tp1_hit:     bool  = False
-    tp2_hit:     bool  = False
     realised_pnl:float = 0.0
     entry_equity:float = 0.0
-    peak_profit_pct: float = 0.0   # software trailing: max favourable excursion seen
-    sw_trail_locked: bool  = False  # True once SW trail has moved SL to break-even
+    peak_profit_pct: float = 0.0   # pre-TP1 software trailing: max favourable excursion seen
+    sw_trail_locked: bool  = False  # True once pre-TP1 SW trail has moved SL to break-even
+    peak_price:      float = 0.0   # post-TP1 runner: best favourable price seen
+    trail_callback_pct: float = 0.0  # post-TP1 runner: software trail callback %
 
     @property
     def hold_side(self) -> str:
@@ -427,16 +434,6 @@ class ActiveTrade:
     @property
     def size_tp1(self) -> float:
         return round(self.size_total * TP1_CLOSE_PCT, 6)
-
-    @property
-    def size_tp2(self) -> float:
-        return round(self.size_total * TP2_CLOSE_PCT, 6)
-
-    @property
-    def size_remaining(self) -> float:
-        closed = (self.size_tp1 if self.tp1_hit else 0) + \
-                 (self.size_tp2 if self.tp2_hit else 0)
-        return max(round(self.size_total - closed, 6), 0)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -781,20 +778,19 @@ class TradeExecutor:
             #   Closes exactly 50% of position at +1.6% — locks in real profit
             #   on every winning trade regardless of what happens after.
             #
-            # Trailing stop (moving_plan, remaining 50%):
-            #   Activates immediately (not waiting for TP1 to fill first).
-            #   Trails 1.5% from peak — catches big trend moves.
-            #   If TP1 fills first, trail covers the runner automatically.
-            #   If SL hits before either, full position closed by SL.
+            # Trailing stop (software, remaining 50%):
+            #   Bitget's exchange-side moving_plan order was unreliable (see incident
+            #   notes) — the bot now manages the trail itself in _check_position().
+            #   Until TP1 fills, the runner is protected by the full-size SL placed
+            #   in Step 3. Once TP1 crosses, SL moves to break-even and the monitor
+            #   loop ratchets it toward peak price at trail_callback_pct.
             #
             tp1_order_id = ""
             tp2_order_id = ""
 
-            # ── TP / Trailing stop setup ──────────────────────────────────────
-            # Each piece is placed independently with its own try/except so that
-            # a failure on TP1 does NOT prevent the trailing stop from being placed,
-            # and vice versa. Every error is logged verbosely so Railway logs show
-            # exactly which Bitget error code caused the failure.
+            # ── Step 4a: Fixed TP1 limit order (50% of position) ─────────────
+            # Each piece is placed independently so a failure here doesn't affect
+            # the SL already in place. Errors are logged verbosely.
             try:
                 sym_info_t    = self.client.get_symbol_info(symbol)
                 price_place_t = int(sym_info_t.get("pricePlace", 4))
@@ -810,22 +806,7 @@ class TradeExecutor:
             qty_runner = round(qty - qty_tp1, vol_place_t)
             can_split  = (qty_tp1 >= min_size and qty_runner >= min_size)
             close_side = "sell" if direction == "LONG" else "buy"
-            trail_hold_side = "buy" if direction == "LONG" else "sell"
-            atr_val = sig.atr if sig.atr > 0 else actual_price * 0.008
-            # Ensure trigger is at least 0.5% from entry (Bitget rejects if gap too small)
-            min_gap = actual_price * 0.005
-            atr_val = max(atr_val, min_gap)
-            trail_qty = qty_runner if can_split else qty
 
-            if direction == "LONG":
-                trail_trigger = round(actual_price + atr_val, price_place_t)
-            else:
-                trail_trigger = round(actual_price - atr_val, price_place_t)
-            print(f"  [EX] Trail trigger: {_fp(trail_trigger)} "
-                  f"({'above' if direction == 'LONG' else 'below'} entry {_fp(actual_price)}, "
-                  f"gap={atr_val/actual_price*100:.2f}%)")
-
-            # ── Step 4a: Fixed TP1 limit order (50% of position) ─────────────
             if can_split:
                 try:
                     tp1_result   = self.client.place_limit_order(
@@ -835,51 +816,15 @@ class TradeExecutor:
                     print(f"  [EX] ✅ Fixed TP1 limit: {close_side} {qty_tp1} @ {_fp(tp1)}")
                 except Exception as _tp1e:
                     print(f"  [EX] ⚠️ TP1 limit order FAILED: {_tp1e}")
-                    tg(f"⚠️ <b>TP1 failed — {symbol}</b>\n{str(_tp1e)[:200]}\nTrailing stop still being placed.")
+                    tg(f"⚠️ <b>TP1 failed — {symbol}</b>\n{str(_tp1e)[:200]}\nSL still protects the position.")
             else:
                 print(f"  [EX] Position too small to split "
-                      f"(qty={qty} min={min_size}) — full trail on whole position")
+                      f"(qty={qty} min={min_size}) — software trail on whole position")
 
-            # ── Step 4b: Trailing stop (runner or full position) ─────────────
-            # Uses moving_plan on Bitget. triggerPrice = entry ± 1 ATR (activation gate).
-            # rangeRate = callback percent as plain integer string "1"–"10".
-            # "3" = 3% callback from peak. Bitget error 40812 fires if value or format wrong.
-            trail_body = {
-                "symbol":       _bg_symbol(symbol),
-                "productType":  PRODUCT_TYPE,
-                "marginCoin":   MARGIN_COIN,
-                "planType":     "moving_plan",
-                "triggerPrice": f"{trail_trigger:.{price_place_t}f}",
-                "triggerType":  "mark_price",
-                "rangeRate":    "3",
-                "holdSide":     trail_hold_side,
-                "size":         f"{trail_qty:.{vol_place_t}f}",
-            }
-            trail_placed = False
-            for _t_attempt in range(3):
-                try:
-                    self.client._request(
-                        "POST", "/api/v2/mix/order/place-tpsl-order", body=trail_body)
-                    trail_placed = True
-                    print(f"  [EX] ✅ Trailing stop: {trail_qty} @ 3% callback, "
-                          f"activates at {_fp(trail_trigger)} "
-                          f"({'runner' if can_split else 'full position'})")
-                    break
-                except Exception as _te:
-                    print(f"  [EX] ⚠️ Trailing stop attempt {_t_attempt+1}/3 FAILED: {_te}")
-                    if _t_attempt < 2:
-                        time.sleep(1.0)
-
-            if not trail_placed:
-                # Trailing stop failed all 3 attempts — alert loudly but don't close
-                # the position. SL is already in place protecting downside. SW trail
-                # in the monitor loop will protect profits as a fallback.
-                import traceback as _tb
-                print(f"  [EX] ❌ Trailing stop FAILED all attempts on {symbol}")
-                tg(f"🚨 <b>Trailing stop FAILED — {symbol}</b>\n"
-                   f"SL is active at {_fp(sl)}.\n"
-                   f"Software trail monitoring activated as fallback.\n"
-                   f"Check Railway logs for Bitget error details.")
+            # Callback % for the post-TP1 software trail — scales with how far
+            # TP1 sits from entry (tighter stops on tighter setups).
+            atr_pct_for_trail = abs(tp1 - actual_price) / actual_price * 100 if actual_price > 0 else 2.0
+            trail_callback_pct = round(max(1.0, min(3.0, atr_pct_for_trail * 0.6)), 1)
 
             # Record trade
             trade = ActiveTrade(
@@ -890,6 +835,7 @@ class TradeExecutor:
                 confidence=getattr(sig, "confidence", ""),
                 sl_order_id=sl_order_id, tp2_order_id=tp2_order_id,
                 entry_equity=self.client.get_total_equity(),
+                trail_callback_pct=trail_callback_pct,
             )
             with self._lock:
                 self.active_trades[symbol] = trade
@@ -924,7 +870,16 @@ class TradeExecutor:
             if age_seconds < 90:
                 return
 
-            pos      = self.client.get_position(trade.symbol)
+            # Use the unfiltered all-positions endpoint and match locally, same as
+            # on_signal()'s "definitive source of truth" check. The symbol-filtered
+            # get_position(symbol) query was intermittently returning empty for a
+            # symbol whose position was still genuinely open on Bitget (propagation
+            # lag on the filtered query, not the account-wide one), which caused
+            # real open positions to get declared closed and abandoned by the bot.
+            all_positions = self.client.get_positions()
+            sig_sym       = _bg_symbol(trade.symbol)
+            pos           = next((p for p in all_positions
+                                   if p.get("symbol", "").upper() == sig_sym), None)
             pos_size = float(pos.get("total", 0)) if pos else 0
             try:
                 sym_info = self.client.get_symbol_info(trade.symbol)
@@ -933,14 +888,16 @@ class TradeExecutor:
                 min_sz = 0.001
 
             if pos is None or pos_size < min_sz:
-                # Require 3 consecutive empty reads (was 2) before confirming close
-                # Extra safety against transient API hiccups
+                # Require 6 consecutive empty reads (~60s) before confirming close —
+                # a real close is permanent, a propagation glitch clears within a
+                # few reads. Combined with the unfiltered query above, this should
+                # only fire on genuine closes.
                 trade._close_strikes = getattr(trade, "_close_strikes", 0) + 1
-                if trade._close_strikes >= 3:
+                if trade._close_strikes >= 6:
                     self._handle_close(trade)
                 else:
                     print(f"  [CHECK] {trade.symbol}: position appears gone "
-                          f"(strike {trade._close_strikes}/3) — confirming...")
+                          f"(strike {trade._close_strikes}/6) — confirming...")
                 return
             else:
                 trade._close_strikes = 0
@@ -981,20 +938,51 @@ class TradeExecutor:
                        f"<i>Bitget trailing stop fallback</i>")
                     self._move_sl(trade, trade.entry_price, "SW trail fallback → break-even")
 
-            # Notify when trailing stop activates (price crossed TP1)
+            # TP1 crossed: move SL to break-even and activate the software trail
+            # on the runner. This used to only send a notification and never
+            # actually moved the stop — the runner rode the full-size SL all
+            # the way back down if price reversed. Now break-even is real.
             if not trade.tp1_hit and current_price > 0 and trade.tp1 > 0:
                 tp1_crossed = (trade.direction == "LONG"  and current_price >= trade.tp1) or \
                               (trade.direction == "SHORT" and current_price <= trade.tp1)
                 if tp1_crossed:
-                    trade.tp1_hit = True
+                    trade.tp1_hit    = True
+                    trade.peak_price = current_price
                     pnl_est = self._calc_partial_pnl(trade, current_price, trade.size_total)
                     sign    = "+" if pnl_est >= 0 else ""
+                    print(f"  [EX] TP1 crossed on {trade.symbol} — moving SL to break-even, "
+                          f"activating {trade.trail_callback_pct}% software trail")
+                    self._move_sl(trade, trade.entry_price, "TP1 hit → break-even")
                     tg(f"✅ <b>TP1 CROSSED — {trade.symbol}</b>\n"
                        f"Price {_fp(current_price)} reached TP1 {_fp(trade.tp1)}\n"
-                       f"🎯 Trailing stop now active — Bitget trailing from peak\n"
+                       f"🎯 SL moved to break-even — runner now on "
+                       f"{trade.trail_callback_pct}% software trail\n"
                        f"Unrealised: ${sign}{pnl_est:.2f}\n"
                        f"<i>{_now()}</i>")
-                    print(f"  [EX] TP1 crossed — trailing stop now active on {trade.symbol}")
+
+            # Post-TP1 continuous software trail: ratchet the SL toward the best
+            # price seen so far, capped at trail_callback_pct behind the peak.
+            # Never loosens — only fires once improvement clears the min step,
+            # so this doesn't hammer the API on every 10s tick.
+            elif trade.tp1_hit and current_price > 0 and trade.trail_callback_pct > 0:
+                if trade.direction == "LONG":
+                    if current_price > trade.peak_price:
+                        trade.peak_price = current_price
+                    candidate_sl = trade.peak_price * (1 - trade.trail_callback_pct / 100)
+                    if candidate_sl > trade.sl * (1 + SW_TRAIL_MIN_STEP_PCT):
+                        print(f"  [SW-TRAIL] {trade.symbol}: new peak {_fp(trade.peak_price)} "
+                              f"— ratcheting SL up")
+                        self._move_sl(trade, candidate_sl,
+                                      f"Software trail: peak {_fp(trade.peak_price)}")
+                else:
+                    if trade.peak_price == 0 or current_price < trade.peak_price:
+                        trade.peak_price = current_price
+                    candidate_sl = trade.peak_price * (1 + trade.trail_callback_pct / 100)
+                    if candidate_sl < trade.sl * (1 - SW_TRAIL_MIN_STEP_PCT):
+                        print(f"  [SW-TRAIL] {trade.symbol}: new peak {_fp(trade.peak_price)} "
+                              f"— ratcheting SL down")
+                        self._move_sl(trade, candidate_sl,
+                                      f"Software trail: peak {_fp(trade.peak_price)}")
 
             # 48h timeout — force close
             if (time.time() - trade.open_time) / 3600 >= 48:
@@ -1019,100 +1007,6 @@ class TradeExecutor:
             tg(f"🔒 <b>SL moved</b> — {trade.symbol}\n{reason}: SL → {_fp(new_sl_price)}")
         except Exception as e:
             print(f"  [EX] SL move failed: {e}")
-
-    def _handle_tp1(self, trade: ActiveTrade):
-        print(f"  [EX] TP1 hit on {trade.symbol}")
-        trade.tp1_hit     = True
-        current_price     = self.client.get_price(trade.symbol)
-        close_side        = "sell" if trade.direction == "LONG" else "buy"
-        try:
-            sym_info  = self.client.get_symbol_info(trade.symbol)
-            vol_place = int(sym_info.get("volumePlace", 2))
-            close_qty = round(trade.size_tp1, vol_place)
-            min_size  = float(sym_info.get("minTradeNum", 0.001))
-            if close_qty >= min_size:
-                self.client.place_market_order(
-                    trade.symbol, close_side, close_qty,
-                    reduce_only=True, client_oid=_client_oid("tp1_close"))
-                print(f"  [EX] TP1 closed {close_qty} {trade.symbol} at market")
-            else:
-                print(f"  [EX] TP1 qty {close_qty} below min {min_size} — skipping partial")
-        except Exception as e:
-            print(f"  [EX] TP1 close error: {e}")
-
-        partial_pnl         = self._calc_partial_pnl(trade, current_price, trade.size_tp1)
-        trade.realised_pnl += partial_pnl
-        self._move_sl(trade, trade.entry_price, "TP1 hit → break-even")
-        sign = "+" if partial_pnl >= 0 else ""
-        tg(f"{_BOT_NAME} 💰 <b>TP1 HIT — {trade.symbol}</b>\n"
-           f"50% closed @ {_fp(current_price)}\n"
-           f"Locked: ${sign}{partial_pnl:.2f}\n"
-           f"🏃 Runner trailing 2% from peak\n"
-           f"<i>{_now()}</i>")
-
-    def _handle_tp2(self, trade: ActiveTrade, pos: dict):
-        print(f"  [EX] TP2 hit on {trade.symbol}")
-        trade.tp2_hit     = True
-        current_price     = self.client.get_price(trade.symbol)
-        close_side        = "sell" if trade.direction == "LONG" else "buy"
-        try:
-            sym_info  = self.client.get_symbol_info(trade.symbol)
-            vol_place = int(sym_info.get("volumePlace", 2))
-            close_qty = round(trade.size_tp2, vol_place)
-            min_size  = float(sym_info.get("minTradeNum", 0.001))
-            if close_qty >= min_size:
-                self.client.place_market_order(
-                    trade.symbol, close_side, close_qty,
-                    reduce_only=True, client_oid=_client_oid("tp2_close"))
-                print(f"  [EX] TP2 closed {close_qty} {trade.symbol} at market")
-        except Exception as e:
-            print(f"  [EX] TP2 close error: {e}")
-
-        partial_pnl         = self._calc_partial_pnl(trade, current_price, trade.size_tp2)
-        trade.realised_pnl += partial_pnl
-        try:
-            atr_pct      = abs(trade.tp1 - trade.entry_price) / trade.entry_price * 100 / TP1_MULT if TP1_MULT > 0 else 1.5
-            callback_pct = max(1.0, min(3.0, atr_pct * 0.8))
-            self.client.cancel_tpsl_orders(trade.symbol)
-            time.sleep(0.4)
-            self._place_trailing_stop(trade, current_price, callback_pct=round(callback_pct, 1))
-        except Exception as e:
-            print(f"  [EX] Trailing stop failed ({e}) — falling back to fixed SL at TP1")
-            self._move_sl(trade, trade.tp1, "TP2 fallback → SL to TP1")
-        tg(self._fmt_tp2(trade, current_price, partial_pnl))
-
-    def _place_trailing_stop(self, trade: ActiveTrade, current_price: float,
-                              callback_pct: float = 1.5):
-        sym       = _bg_symbol(trade.symbol)
-        hold_side = "buy" if trade.direction == "LONG" else "sell"
-        try:
-            pos      = self.client.get_position(trade.symbol)
-            rem_size = float(pos.get("contracts") or pos.get("total") or trade.size_total)
-        except Exception:
-            rem_size = trade.size_total * 0.4
-        try:
-            sym_info  = self.client.get_symbol_info(trade.symbol)
-            vol_place = int(sym_info.get("volumePlace", 2))
-            size_str  = f"{rem_size:.{vol_place}f}"
-        except Exception:
-            size_str  = str(round(rem_size, 2))
-        body = {
-            "symbol":       sym,
-            "productType":  PRODUCT_TYPE,
-            "marginCoin":   MARGIN_COIN,
-            "planType":     "moving_plan",
-            "triggerPrice": _fmt_price(current_price),
-            "triggerType":  "mark_price",
-            "rangeRate":    str(round(callback_pct)),   # plain percent string e.g. "3", not decimal
-            "holdSide":     hold_side,
-            "size":         size_str,
-        }
-        print(f"  [EX] Placing trailing stop: {callback_pct}% callback on {sym} size={size_str}")
-        self.client._request("POST", "/api/v2/mix/order/place-tpsl-order", body=body)
-        print(f"  [EX] Trailing stop placed ✅")
-        tg(f"🎯 <b>Trailing stop active — {trade.symbol}</b>\n"
-           f"Callback: <b>{callback_pct}%</b> from peak\n"
-           f"Follows price automatically on Bitget")
 
     def _handle_close(self, trade: ActiveTrade):
         print(f"  [EX] Position closed: {trade.symbol}")
@@ -1175,8 +1069,6 @@ class TradeExecutor:
         sl_pct       = abs(t.entry_price - t.sl) / t.entry_price * 100
         tp2_pct      = abs(t.tp2 - t.entry_price) / t.entry_price * 100
         rr           = tp2_pct / sl_pct if sl_pct > 0 else 0
-        atr_pct_t    = abs(t.tp1 - t.entry_price) / t.entry_price * 100 if t.entry_price > 0 else 2.0
-        callback_pct = round(max(1.0, min(3.0, atr_pct_t * 0.6)), 1)
         return (
             f"{_BOT_NAME} <b>TRADE OPENED — {t.symbol}</b>\n"
             f"{t.confidence} · Score {t.score:.1f} · {t.session}\n\n"
@@ -1186,19 +1078,10 @@ class TradeExecutor:
             f"<b>Risk</b>      ${t.risk_usd:.2f}\n\n"
             f"🛑 <b>SL</b>   {_fp(t.sl)}  ({sl_pct:.2f}%)\n"
             f"💰 <b>TP1</b>  {_fp(t.tp1)}  (+{abs(t.tp1-t.entry_price)/t.entry_price*100:.1f}%) — closes 50% fixed\n"
-            f"🏃 <b>Trail</b> 2% callback on runner (50%) — active now\n"
+            f"🏃 <b>Trail</b> {t.trail_callback_pct}% software callback on runner (50%) — "
+            f"activates after TP1\n"
             f"💰 <b>TP2</b>  {_fp(t.tp2)}  (+{tp2_pct:.1f}%)  R/R {rr:.1f}x\n\n"
             f"<b>Wallet:</b> ${balance:.2f}  |  <i>{_now()}</i>"
-        )
-
-    def _fmt_tp2(self, t: ActiveTrade, price: float, pnl: float) -> str:
-        sign = "+" if pnl >= 0 else ""
-        return (
-            f"{_BOT_NAME} 💰 <b>TP2 HIT — {t.symbol}</b>\n\n"
-            f"Partial: ${sign}{pnl:.2f}\n"
-            f"Realised: ${t.realised_pnl:+.2f}\n\n"
-            f"🏃 Runner active — SL locked at TP1 ({_fp(t.tp1)})\n"
-            f"<i>{_now()}</i>"
         )
 
     def _fmt_close(self, t: ActiveTrade, equity: float, total_pnl: float) -> str:
