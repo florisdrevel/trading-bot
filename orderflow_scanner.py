@@ -2178,7 +2178,7 @@ class Scanner:
 # ══════════════════════════════════════════════════════════════════════
 #  QUANT SCANNER — continuation / trend-following strategy
 #  Runs as a background thread inside Scanner.
-#  Uses Binance public OHLCV (no Bitget needed for data).
+#  Uses Bitget public OHLCV (Binance geo-blocks Railway egress IPs).
 #  Fires signals through the same executor as the reversal bot.
 #
 #  Strategy: multi-timeframe indicator confluence (EMA, RSI, MACD,
@@ -2263,9 +2263,15 @@ def _keltner(h: "pd.Series", l: "pd.Series", c: "pd.Series",
     atr_s = _atr(h, l, c, n)
     return mid + scalar * atr_s, mid - scalar * atr_s
 
-# Binance exchange for quant scanner (public, no keys)
+# Bitget exchange for quant scanner (public OHLCV, no keys needed).
+# Binance geo-blocks Railway's egress IPs (HTTP 451), so this reuses the
+# same exchange the main reversal gates already fetch OHLCV from.
 try:
-    _qex = ccxt.binance({"enableRateLimit": True, "timeout": 30_000})
+    _qex = ccxt.bitget({
+        "enableRateLimit": True,
+        "options": {"defaultType": "swap"},
+        "timeout": 30_000,
+    })
     _qex_lock = threading.Lock()
     _qex_available = True
 except Exception:
@@ -2284,8 +2290,9 @@ def _q_fetch(symbol: str, tf: str, limit: int):
         if cached and (time.time() - cached[1]) < ttl:
             return cached[0]
     try:
+        bg_symbol = symbol if symbol.endswith(":USDT") else symbol + ":USDT"
         with _qex_lock:
-            raw = _qex.fetch_ohlcv(symbol, tf, limit=limit)
+            raw = _qex.fetch_ohlcv(bg_symbol, tf, limit=limit)
         if len(raw) < 50:
             return None
         df = pd.DataFrame(raw, columns=["ts","Open","High","Low","Close","Vol"])
@@ -2385,7 +2392,7 @@ def _q_liq_sweep(df, lookback=15):
     return None
 
 
-# Global HTF bias cache for quant scanner (re-uses BTC 4h from Binance)
+# Global HTF bias cache for quant scanner (re-uses BTC 4h from Bitget)
 _q_htf_cache: dict = {"bias": "NEUTRAL", "ts": 0.0}
 _Q_HTF_BIAS_TTL = 14400  # 4h
 
