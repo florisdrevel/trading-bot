@@ -426,6 +426,8 @@ class ActiveTrade:
     sw_trail_locked: bool  = False  # True once pre-TP1 SW trail has moved SL to break-even
     peak_price:      float = 0.0   # post-TP1 runner: best favourable price seen
     trail_callback_pct: float = 0.0  # post-TP1 runner: software trail callback %
+    tp1_full_close:  bool  = False  # True when position was too small to split —
+                                     # the "TP1" order closes 100%, no runner to trail
 
     @property
     def hold_side(self) -> str:
@@ -806,6 +808,7 @@ class TradeExecutor:
             qty_runner = round(qty - qty_tp1, vol_place_t)
             can_split  = (qty_tp1 >= min_size and qty_runner >= min_size)
             close_side = "sell" if direction == "LONG" else "buy"
+            tp1_full_close = not can_split
 
             if can_split:
                 try:
@@ -818,8 +821,19 @@ class TradeExecutor:
                     print(f"  [EX] ⚠️ TP1 limit order FAILED: {_tp1e}")
                     tg(f"⚠️ <b>TP1 failed — {symbol}</b>\n{str(_tp1e)[:200]}\nSL still protects the position.")
             else:
+                # Too small to split — place ONE fixed TP for the full position
+                # instead of leaving no take-profit order at all.
                 print(f"  [EX] Position too small to split "
-                      f"(qty={qty} min={min_size}) — software trail on whole position")
+                      f"(qty={qty} min={min_size}) — full-position TP at {_fp(tp1)}")
+                try:
+                    tp1_result   = self.client.place_limit_order(
+                        symbol, close_side, qty, tp1,
+                        reduce_only=True, client_oid=_client_oid("tp1_full"))
+                    tp1_order_id = tp1_result.get("orderId", "") if tp1_result else ""
+                    print(f"  [EX] ✅ Full-position TP limit: {close_side} {qty} @ {_fp(tp1)}")
+                except Exception as _tp1e:
+                    print(f"  [EX] ⚠️ Full-position TP order FAILED: {_tp1e}")
+                    tg(f"⚠️ <b>TP failed — {symbol}</b>\n{str(_tp1e)[:200]}\nSL still protects the position.")
 
             # Callback % for the post-TP1 software trail — scales with how far
             # TP1 sits from entry (tighter stops on tighter setups).
@@ -836,6 +850,7 @@ class TradeExecutor:
                 sl_order_id=sl_order_id, tp2_order_id=tp2_order_id,
                 entry_equity=self.client.get_total_equity(),
                 trail_callback_pct=trail_callback_pct,
+                tp1_full_close=tp1_full_close,
             )
             with self._lock:
                 self.active_trades[symbol] = trade
@@ -942,7 +957,10 @@ class TradeExecutor:
             # on the runner. This used to only send a notification and never
             # actually moved the stop — the runner rode the full-size SL all
             # the way back down if price reversed. Now break-even is real.
-            if not trade.tp1_hit and current_price > 0 and trade.tp1 > 0:
+            # Skipped for tp1_full_close trades (too small to split) — there the
+            # TP order closes 100% of the position on the exchange, so there's
+            # no runner to protect; the normal close-detection path handles it.
+            if not trade.tp1_hit and current_price > 0 and trade.tp1 > 0 and not trade.tp1_full_close:
                 tp1_crossed = (trade.direction == "LONG"  and current_price >= trade.tp1) or \
                               (trade.direction == "SHORT" and current_price <= trade.tp1)
                 if tp1_crossed:
@@ -964,7 +982,8 @@ class TradeExecutor:
             # price seen so far, capped at trail_callback_pct behind the peak.
             # Never loosens — only fires once improvement clears the min step,
             # so this doesn't hammer the API on every 10s tick.
-            elif trade.tp1_hit and current_price > 0 and trade.trail_callback_pct > 0:
+            elif (trade.tp1_hit and not trade.tp1_full_close
+                  and current_price > 0 and trade.trail_callback_pct > 0):
                 if trade.direction == "LONG":
                     if current_price > trade.peak_price:
                         trade.peak_price = current_price
@@ -1069,6 +1088,15 @@ class TradeExecutor:
         sl_pct       = abs(t.entry_price - t.sl) / t.entry_price * 100
         tp2_pct      = abs(t.tp2 - t.entry_price) / t.entry_price * 100
         rr           = tp2_pct / sl_pct if sl_pct > 0 else 0
+        if t.tp1_full_close:
+            tp_line    = (f"💰 <b>TP</b>   {_fp(t.tp1)}  (+{abs(t.tp1-t.entry_price)/t.entry_price*100:.1f}%) "
+                          f"— closes 100% (position too small to split)\n")
+            trail_line = ""
+        else:
+            tp_line    = (f"💰 <b>TP1</b>  {_fp(t.tp1)}  (+{abs(t.tp1-t.entry_price)/t.entry_price*100:.1f}%) "
+                          f"— closes 50% fixed\n")
+            trail_line = (f"🏃 <b>Trail</b> {t.trail_callback_pct}% software callback on runner (50%) — "
+                          f"activates after TP1\n")
         return (
             f"{_BOT_NAME} <b>TRADE OPENED — {t.symbol}</b>\n"
             f"{t.confidence} · Score {t.score:.1f} · {t.session}\n\n"
@@ -1077,9 +1105,8 @@ class TradeExecutor:
             f"<b>Notional</b>  ~${notional:.2f}\n"
             f"<b>Risk</b>      ${t.risk_usd:.2f}\n\n"
             f"🛑 <b>SL</b>   {_fp(t.sl)}  ({sl_pct:.2f}%)\n"
-            f"💰 <b>TP1</b>  {_fp(t.tp1)}  (+{abs(t.tp1-t.entry_price)/t.entry_price*100:.1f}%) — closes 50% fixed\n"
-            f"🏃 <b>Trail</b> {t.trail_callback_pct}% software callback on runner (50%) — "
-            f"activates after TP1\n"
+            f"{tp_line}"
+            f"{trail_line}"
             f"💰 <b>TP2</b>  {_fp(t.tp2)}  (+{tp2_pct:.1f}%)  R/R {rr:.1f}x\n\n"
             f"<b>Wallet:</b> ${balance:.2f}  |  <i>{_now()}</i>"
         )
