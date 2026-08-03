@@ -922,36 +922,52 @@ class TradeExecutor:
                 current_price = float(pos.get("markPrice") or
                                       pos.get("info", {}).get("markPrice") or 0)
 
-            # ── Software trailing profit lock (safety net for Bitget trail failures) ──
-            # Tracks peak unrealised profit. If trade moves +1.5% in our favour and
-            # then retraces to break-even without Bitget's trailing stop firing,
-            # this catches it and moves SL to break-even independently.
+            # ── Pre-TP1 software trailing stop ──
+            # Old behaviour: a one-shot trigger that waited for the trade to peak
+            # at +1.5% and then fully round-trip back to +0.1% before doing
+            # anything — by the time it fired, the entire favourable move had
+            # already been given back, and it only ever flattened to break-even.
+            # That's exactly the "closed at break-even after a big run-up"
+            # symptom. Now it continuously ratchets the SL toward the peak
+            # price once the move clears trail_callback_pct, the same
+            # mechanism (and same per-trade callback %) used post-TP1 —
+            # so it locks in a growing share of the peak instead of waiting
+            # for a full retrace.
             if current_price > 0 and not trade.tp1_hit:
                 if trade.direction == "SHORT":
                     pnl_pct = (trade.entry_price - current_price) / trade.entry_price * 100
                 else:
                     pnl_pct = (current_price - trade.entry_price) / trade.entry_price * 100
 
-                # Update peak
                 if pnl_pct > trade.peak_profit_pct:
                     trade.peak_profit_pct = pnl_pct
+                    trade.peak_price       = current_price
                     if pnl_pct >= 1.0:
                         print(f"  [SW-TRAIL] {trade.symbol}: new peak +{pnl_pct:.2f}%")
 
-                # If we peaked at >= 1.5% profit and have now retraced to <= 0.1% profit,
-                # move SL to break-even — Bitget's trailing stop didn't protect us
-                if (trade.peak_profit_pct >= 1.5
-                        and pnl_pct <= 0.1
-                        and not trade.sw_trail_locked
-                        and trade.sl != trade.entry_price):
+                # Arm the trail once the peak clears the callback distance —
+                # avoids trailing at a distance tighter than normal noise.
+                if (not trade.sw_trail_locked
+                        and trade.peak_profit_pct >= trade.trail_callback_pct):
                     trade.sw_trail_locked = True
-                    print(f"  [SW-TRAIL] {trade.symbol}: peak was +{trade.peak_profit_pct:.2f}%, "
-                          f"now +{pnl_pct:.2f}% — moving SL to break-even (Bitget trail fallback)")
-                    tg(f"🛡️ <b>SW Trail Activated — {trade.symbol}</b>\n"
-                       f"Peak profit was +{trade.peak_profit_pct:.1f}%\n"
-                       f"Now at +{pnl_pct:.1f}% — SL moved to break-even\n"
-                       f"<i>Bitget trailing stop fallback</i>")
-                    self._move_sl(trade, trade.entry_price, "SW trail fallback → break-even")
+                    print(f"  [SW-TRAIL] {trade.symbol}: armed at peak +{trade.peak_profit_pct:.2f}% "
+                          f"— trailing {trade.trail_callback_pct}% behind price")
+                    tg(f"🛡️ <b>SW Trail Armed — {trade.symbol}</b>\n"
+                       f"Peak +{trade.peak_profit_pct:.1f}% — now trailing "
+                       f"{trade.trail_callback_pct}% behind the peak (pre-TP1)\n"
+                       f"<i>{_now()}</i>")
+
+                if trade.sw_trail_locked and trade.peak_price > 0:
+                    if trade.direction == "LONG":
+                        candidate_sl = trade.peak_price * (1 - trade.trail_callback_pct / 100)
+                        if candidate_sl > trade.sl * (1 + SW_TRAIL_MIN_STEP_PCT):
+                            self._move_sl(trade, candidate_sl,
+                                          f"Pre-TP1 trail: peak {_fp(trade.peak_price)}")
+                    else:
+                        candidate_sl = trade.peak_price * (1 + trade.trail_callback_pct / 100)
+                        if candidate_sl < trade.sl * (1 - SW_TRAIL_MIN_STEP_PCT):
+                            self._move_sl(trade, candidate_sl,
+                                          f"Pre-TP1 trail: peak {_fp(trade.peak_price)}")
 
             # TP1 crossed: move SL to break-even and activate the software trail
             # on the runner. This used to only send a notification and never
@@ -966,14 +982,20 @@ class TradeExecutor:
                 if tp1_crossed:
                     trade.tp1_hit    = True
                     trade.peak_price = current_price
+                    # Never regress the SL — the pre-TP1 trail may have already
+                    # locked in more than break-even by the time price reaches TP1.
+                    if trade.direction == "LONG":
+                        be_target = max(trade.entry_price, trade.sl)
+                    else:
+                        be_target = min(trade.entry_price, trade.sl)
                     pnl_est = self._calc_partial_pnl(trade, current_price, trade.size_total)
                     sign    = "+" if pnl_est >= 0 else ""
                     print(f"  [EX] TP1 crossed on {trade.symbol} — moving SL to break-even, "
                           f"activating {trade.trail_callback_pct}% software trail")
-                    self._move_sl(trade, trade.entry_price, "TP1 hit → break-even")
+                    self._move_sl(trade, be_target, "TP1 hit → break-even")
                     tg(f"✅ <b>TP1 CROSSED — {trade.symbol}</b>\n"
                        f"Price {_fp(current_price)} reached TP1 {_fp(trade.tp1)}\n"
-                       f"🎯 SL moved to break-even — runner now on "
+                       f"🎯 SL moved to {_fp(be_target)} — runner now on "
                        f"{trade.trail_callback_pct}% software trail\n"
                        f"Unrealised: ${sign}{pnl_est:.2f}\n"
                        f"<i>{_now()}</i>")
