@@ -169,20 +169,35 @@ _short_meta  = {}
 # ══════════════════════════════════════════════════════════════════
 #  TELEGRAM
 # ══════════════════════════════════════════════════════════════════
+# Loaded once — the same account list Scanner uses to build its executors.
+# Each Bitget account is paired with its own Telegram chat (see
+# trade_executor.load_account_configs), so strategy-level messages that
+# aren't tied to one account's wallet (signal fired, ML update, daily
+# summary skeleton) go out to every configured chat here.
+try:
+    from trade_executor import load_account_configs as _load_account_configs
+    _ACCOUNTS = _load_account_configs()
+except Exception:
+    _ACCOUNTS = []
+
 def tg(msg: str):
-    token   = os.getenv("TELEGRAM_TOKEN")
-    chat_id = os.getenv("TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
+    if not _ACCOUNTS:
         print(f"[TG] {msg[:120]}")
         return
-    try:
-        requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
-            timeout=10
-        )
-    except Exception as e:
-        print(f"[TG err] {e}")
+    seen_chats = set()
+    for acc in _ACCOUNTS:
+        token, chat_id = acc.telegram_token, acc.telegram_chat_id
+        if not token or not chat_id or (token, chat_id) in seen_chats:
+            continue
+        seen_chats.add((token, chat_id))
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                timeout=10
+            )
+        except Exception as e:
+            print(f"[TG err] {e}")
 
 # ══════════════════════════════════════════════════════════════════
 #  SIGNAL DATACLASS
@@ -1175,15 +1190,19 @@ class Scanner:
         self.cycle        = 0
         self.last_train   = 0
         self.last_summary = 0
-        self.executor     = None
+        self.executors    = []
         self._init_exec()
         load_ml_models()
 
     def _init_exec(self):
         try:
             from trade_executor import TradeExecutor
-            self.executor = TradeExecutor()
-            print(f"✅ Executor connected [{MODE} mode]")
+            for account in _ACCOUNTS:
+                try:
+                    self.executors.append(TradeExecutor(account))
+                    print(f"✅ Executor connected [{MODE} mode] — {account.label}")
+                except Exception as e:
+                    print(f"⚠️  Executor [{account.label}]: {e}")
         except Exception as e:
             print(f"⚠️  Executor: {e}")
 
@@ -1848,9 +1867,9 @@ class Scanner:
               f"OB={sig['ob_ratio']} score={sig['score']} "
               f"{'🚨LIQ' if sig.get('is_liq') else ''}")
 
-        if self.executor:
+        for executor in self.executors:
             try:
-                self.executor.on_signal(Signal(
+                executor.on_signal(Signal(
                     symbol    = sig["symbol"].replace("USDT", "/USDT"),
                     direction = sig["direction"],
                     entry     = sig["entry"],
@@ -1873,7 +1892,7 @@ class Scanner:
                     ],
                 ))
             except Exception as e:
-                print(f"  Executor err: {e}")
+                print(f"  Executor [{executor.label}] err: {e}")
 
     # ── OUTCOME TRACKER ────────────────────────────────────────────
     def _track_outcomes(self):
@@ -1896,21 +1915,30 @@ class Scanner:
         _open_on_ex   = set()   # symbols confirmed open on Bitget this loop
         while True:
             try:
-                # Fetch all currently open positions from Bitget once per loop
-                # This is the ground truth — if a symbol isn't here it closed
+                # Fetch all currently open positions from every account once per loop.
+                # This is the ground truth — if a symbol isn't open on ANY account
+                # it closed. A signal is only "closed" once it's gone from all of
+                # them; if any single account's fetch fails, treat the whole cycle
+                # as unreliable rather than risk a false close from a partial read.
                 try:
-                    if self.executor and self.executor.client:
-                        live_positions = self.executor.client.get_positions()
-                        # Track as "symbol:direction" — direction-specific so LONG bot
-                        # won't treat a SHORT bot's ETH position as its own open trade
-                        _open_on_ex = set()
-                        for p in live_positions:
-                            if float(p.get("total", 0)) > 0:
-                                sym_key = p.get("symbol","").replace("USDT","") + "USDT"
-                                side    = p.get("holdSide","").upper()
-                                dir_key = "LONG" if side == "LONG" else "SHORT"
-                                _open_on_ex.add(f"{sym_key}:{dir_key}")
-                        self._last_pos_fetch_ok = True  # fetch succeeded
+                    if self.executors:
+                        _open_on_ex   = set()
+                        all_fetches_ok = True
+                        for executor in self.executors:
+                            try:
+                                live_positions = executor.client.get_positions()
+                            except Exception:
+                                all_fetches_ok = False
+                                continue
+                            # Track as "symbol:direction" — direction-specific so LONG bot
+                            # won't treat a SHORT bot's ETH position as its own open trade
+                            for p in live_positions:
+                                if float(p.get("total", 0)) > 0:
+                                    sym_key = p.get("symbol","").replace("USDT","") + "USDT"
+                                    side    = p.get("holdSide","").upper()
+                                    dir_key = "LONG" if side == "LONG" else "SHORT"
+                                    _open_on_ex.add(f"{sym_key}:{dir_key}")
+                        self._last_pos_fetch_ok = all_fetches_ok
                     else:
                         _open_on_ex = set()
                         self._last_pos_fetch_ok = False
@@ -2031,18 +2059,22 @@ class Scanner:
 
             n, w, l, avg = row[0] or 0, row[1] or 0, row[2] or 0, row[3] or 0
             at, aw, ap   = all_t[0] or 0, all_t[1] or 0, all_t[2] or 0
-            bal = "?"
-            try:
-                if self.executor:
-                    bal = f"${self.executor.client.get_balance():.2f}"
-            except: pass
+            ml_line     = f"{count_completed()}/{ML_MIN_SAMPLES}"
+            regime_line = get_btc_regime()['regime']
 
-            tg(f"{BOT_NAME} <b>Daily Summary — {today}</b>\n\n"
-               f"💰 Wallet: <b>{bal} USDT</b>\n\n"
-               f"Today: {n} trades | {w}W/{l}L | avg {(avg or 0)*100:+.2f}%\n"
-               f"All time: {at} trades | {aw}W | total {(ap or 0)*100:+.2f}%\n\n"
-               f"ML: {count_completed()}/{ML_MIN_SAMPLES} | "
-               f"Regime: {get_btc_regime()['regime']}")
+            # Wallet balance is account-specific — send one summary per account
+            # to its own paired Telegram chat, sharing the strategy-level stats.
+            for executor in self.executors:
+                bal = "?"
+                try:
+                    bal = f"${executor.client.get_balance():.2f}"
+                except: pass
+                executor.tg(
+                    f"{BOT_NAME} · {executor.label} <b>Daily Summary — {today}</b>\n\n"
+                    f"💰 Wallet: <b>{bal} USDT</b>\n\n"
+                    f"Today: {n} trades | {w}W/{l}L | avg {(avg or 0)*100:+.2f}%\n"
+                    f"All time: {at} trades | {aw}W | total {(ap or 0)*100:+.2f}%\n\n"
+                    f"ML: {ml_line} | Regime: {regime_line}")
         except Exception as e:
             print(f"  [Summary err] {e}")
 
@@ -2081,13 +2113,6 @@ class Scanner:
         threading.Thread(target=_scan_liquidations_loop, daemon=True).start()
         threading.Thread(target=self._quant_scan_loop, daemon=True).start()
 
-        bal = "unknown"
-        try:
-            if self.executor:
-                b = self.executor.client.get_balance()
-                if b: bal = f"${b:.2f} USDT"
-        except: pass
-
         htf  = get_htf_bias()
         ml_n = count_completed()
         if (_long_model or _short_model) and ml_n >= ML_MIN_SAMPLES:
@@ -2097,12 +2122,22 @@ class Scanner:
         gate_chain = ("OB → HTF → CoinRSI → LT → Funding → Vol → Wick → "
                       + ("ML ✅" if ml_n >= ML_MIN_SAMPLES else "ML ⏳"))
         cascade_status = "✅ ON" if CASCADE_ENABLED else "⛔ OFF"
-        tg(f"{BOT_NAME} <b>Live</b>\n\n"
-           f"💰 Wallet: <b>{bal}</b>\n"
-           f"HTF: {htf['bias']} | RSI: {htf['rsi']:.0f} | "
-           f"Ext: {htf['dist_pct']*100:+.2f}%\n"
-           f"ML: {ml_status} | Cascade: {cascade_status}\n"
-           f"Gates: {gate_chain}")
+
+        # Wallet balance is account-specific — one "Live" message per account
+        # to its own paired Telegram chat.
+        for executor in self.executors:
+            bal = "unknown"
+            try:
+                b = executor.client.get_balance()
+                if b: bal = f"${b:.2f} USDT"
+            except: pass
+            executor.tg(
+                f"{BOT_NAME} · {executor.label} <b>Live</b>\n\n"
+                f"💰 Wallet: <b>{bal}</b>\n"
+                f"HTF: {htf['bias']} | RSI: {htf['rsi']:.0f} | "
+                f"Ext: {htf['dist_pct']*100:+.2f}%\n"
+                f"ML: {ml_status} | Cascade: {cascade_status}\n"
+                f"Gates: {gate_chain}")
 
         while True:
             try:
@@ -2711,9 +2746,9 @@ def _fire_quant(self, sig: dict):
     print(f"  📈 QUANT {sig['direction']} {sig['symbol']} "
           f"score={sig['score']} rr={rr}x{'  SWEEP' if sig['has_sweep'] else ''}")
 
-    if self.executor:
+    for executor in self.executors:
         try:
-            self.executor.on_signal(Signal(
+            executor.on_signal(Signal(
                 symbol    = sig["ex_symbol"],
                 direction = sig["direction"],
                 entry     = sig["entry"],
@@ -2728,15 +2763,16 @@ def _fire_quant(self, sig: dict):
                 reasons   = sig["reasons"],
             ))
         except Exception as e:
-            print(f"  [QUANT] Executor error: {e}")
+            print(f"  [QUANT] Executor [{executor.label}] error: {e}")
 
 
 def _quant_scan_loop(self):
     """
     Background thread — scans all 20 coins every 5 minutes using the
     quant (continuation) strategy. Completely independent of the reversal
-    bot's main loop. Both strategies share the same executor and position
-    limits — executor's on_signal() enforces the 5-position hard cap.
+    bot's main loop. Both strategies share the same executors (one per
+    configured account) and position limits — each executor's on_signal()
+    enforces its own 5-position hard cap.
     """
     if not _QUANT_DEPS or not _qex_available:
         print(" [QUANT] Dependencies missing — quant scan disabled")

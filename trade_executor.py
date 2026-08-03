@@ -44,6 +44,51 @@ class Signal:
         if self.reasons is None:
             self.reasons = []
 
+
+@dataclass
+class AccountConfig:
+    """One Bitget account + its paired Telegram destination."""
+    label:             str
+    bitget_api_key:    str
+    bitget_secret_key: str
+    bitget_passphrase: str
+    telegram_token:    str
+    telegram_chat_id:  str
+
+
+def load_account_configs() -> list:
+    """
+    One AccountConfig per configured Bitget account, each wired to its own
+    Telegram chat — account N via BITGET_API_KEY_N / BITGET_SECRET_KEY_N /
+    BITGET_PASSPHRASE_N / TELEGRAM_TOKEN_N / TELEGRAM_CHAT_ID_N / ACCOUNT_LABEL_N.
+    Account 1 falls back to the legacy unsuffixed env vars if _1 isn't set,
+    so an existing single-account deployment needs zero env var changes.
+    Stops at the first index with no API key configured.
+    """
+    configs = []
+    n = 1
+    while True:
+        suffix  = f"_{n}"
+        api_key = os.getenv(f"BITGET_API_KEY{suffix}")
+        if not api_key and n == 1:
+            api_key = os.getenv("BITGET_API_KEY", "")
+            secret     = os.getenv("BITGET_SECRET_KEY", "")
+            passphrase = os.getenv("BITGET_PASSPHRASE", "")
+            tg_token   = os.getenv("TELEGRAM_TOKEN", "")
+            tg_chat    = os.getenv("TELEGRAM_CHAT_ID", "")
+            label      = os.getenv("ACCOUNT_LABEL_1", "Account 1")
+        else:
+            secret     = os.getenv(f"BITGET_SECRET_KEY{suffix}", "")
+            passphrase = os.getenv(f"BITGET_PASSPHRASE{suffix}", "")
+            tg_token   = os.getenv(f"TELEGRAM_TOKEN{suffix}", "")
+            tg_chat    = os.getenv(f"TELEGRAM_CHAT_ID{suffix}", "")
+            label      = os.getenv(f"ACCOUNT_LABEL{suffix}", f"Account {n}")
+        if not api_key:
+            break
+        configs.append(AccountConfig(label, api_key, secret, passphrase, tg_token, tg_chat))
+        n += 1
+    return configs
+
 # ══════════════════════════════════════════════════════════════════════
 #  CONFIG
 # ══════════════════════════════════════════════════════════════════════
@@ -51,12 +96,6 @@ class Signal:
 _BOT_MODE = os.getenv("BOT_MODE", "LONG")
 _BOT_ICON = "🤖🚀" if _BOT_MODE == "LONG" else "🤖☄️"
 _BOT_NAME = f"{_BOT_ICON} Long-Bot" if _BOT_MODE == "LONG" else f"{_BOT_ICON} Short-Bot"
-
-BITGET_API_KEY     = os.getenv("BITGET_API_KEY", "")
-BITGET_SECRET_KEY  = os.getenv("BITGET_SECRET_KEY", "")
-BITGET_PASSPHRASE  = os.getenv("BITGET_PASSPHRASE", "")
-TELEGRAM_TOKEN     = os.getenv("TELEGRAM_TOKEN", "")
-TELEGRAM_CHAT_ID   = os.getenv("TELEGRAM_CHAT_ID", "")
 
 BITGET_BASE        = "https://api.bitget.com"
 PRODUCT_TYPE       = "USDT-FUTURES"
@@ -92,20 +131,20 @@ MAX_RETRIES        = 3
 # ══════════════════════════════════════════════════════════════════════
 #  TELEGRAM
 # ══════════════════════════════════════════════════════════════════════
-def tg(msg: str, silent: bool = False):
-    """Send Telegram message — never crashes the bot."""
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        print(f"[TG] {msg}")
+def _send_telegram(token: str, chat_id: str, label: str, msg: str, silent: bool = False):
+    """Send a Telegram message via a specific bot token/chat — never crashes the caller."""
+    if not token or not chat_id:
+        print(f"[TG:{label}] {msg}")
         return
     try:
         requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": msg,
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": msg,
                   "parse_mode": "HTML", "disable_notification": silent},
             timeout=10
         )
     except Exception as e:
-        print(f"TG error: {e}")
+        print(f"TG error [{label}]: {e}")
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -140,10 +179,10 @@ def _client_oid(prefix: str) -> str:
 #  BITGET CLIENT
 # ══════════════════════════════════════════════════════════════════════
 class BitgetClient:
-    def __init__(self):
-        self.key        = BITGET_API_KEY
-        self.secret     = BITGET_SECRET_KEY
-        self.passphrase = BITGET_PASSPHRASE
+    def __init__(self, api_key: str, secret_key: str, passphrase: str):
+        self.key        = api_key
+        self.secret     = secret_key
+        self.passphrase = passphrase
         self.session    = requests.Session()
 
     def _sign(self, ts: str, method: str, path: str, body: str = "") -> str:
@@ -482,18 +521,27 @@ class DailyTracker:
 #  EXECUTOR
 # ══════════════════════════════════════════════════════════════════════
 class TradeExecutor:
-    def __init__(self):
-        self.client          = BitgetClient()
+    def __init__(self, account: AccountConfig):
+        self.label            = account.label
+        self.telegram_token   = account.telegram_token
+        self.telegram_chat_id = account.telegram_chat_id
+        self.client          = BitgetClient(account.bitget_api_key,
+                                             account.bitget_secret_key,
+                                             account.bitget_passphrase)
         self.tracker         = DailyTracker()
         self.active_trades: dict = {}   # symbol -> ActiveTrade
+        self.open_symbols: set   = set()
         self._lock           = threading.Lock()
         self._monitor_thread = None
         self._running        = False
         self._sync_from_bitget()
         self._running        = True
         self._monitor_thread = threading.Thread(
-            target=self._monitor_loop, daemon=True, name="PositionMonitor")
+            target=self._monitor_loop, daemon=True, name=f"PositionMonitor-{self.label}")
         self._monitor_thread.start()
+
+    def tg(self, msg: str, silent: bool = False):
+        _send_telegram(self.telegram_token, self.telegram_chat_id, self.label, msg, silent)
 
     def _sync_from_bitget(self):
         """On startup, rebuild active_trades from actual Bitget open positions.
@@ -501,7 +549,7 @@ class TradeExecutor:
         Both bots share one account — without this filter the LONG bot would
         adopt the SHORT bot's positions and close them erroneously.
         """
-        if not BITGET_API_KEY:
+        if not self.client.key:
             return
         try:
             positions = self.client.get_positions()
@@ -555,7 +603,7 @@ class TradeExecutor:
                         entry_equity=self.client.get_total_equity(),
                     )
                     self.active_trades[sym_norm] = trade
-                    EXECUTOR_OPEN_SYMBOLS.add(sym_norm)
+                    self.open_symbols.add(sym_norm)
                     print(f"  [SYNC] Recovered: {sym_norm} {direction} size={size}")
             if positions:
                 print(f"  [SYNC] Recovered {len(positions)} position(s) from Bitget")
@@ -612,11 +660,11 @@ class TradeExecutor:
             self.tracker.reset_if_new_day(equity)
             halted, reason = self.tracker.is_halted()
             if halted:
-                tg(f"🚨 <b>DAILY LOSS LIMIT</b>\nSkipping {sig.symbol}: {reason}")
+                self.tg(f"🚨 <b>DAILY LOSS LIMIT</b>\nSkipping {sig.symbol}: {reason}")
                 return False
-            if not BITGET_API_KEY:
+            if not self.client.key:
                 print("  [EX] No Bitget credentials — signal only mode")
-                tg(f"⚠️ No API key — {sig.symbol} signal only, no execution")
+                self.tg(f"⚠️ No API key — {sig.symbol} signal only, no execution")
                 return False
         return self._open_trade(sig)
 
@@ -634,10 +682,10 @@ class TradeExecutor:
             balance = self.client.get_total_equity()
             avail   = self.client.get_balance()
             if balance < 5:
-                tg(f"⚠️ Insufficient equity: ${balance:.2f}")
+                self.tg(f"⚠️ Insufficient equity: ${balance:.2f}")
                 return False
             if avail < 2:
-                tg(f"⚠️ Insufficient available margin: ${avail:.2f}")
+                self.tg(f"⚠️ Insufficient available margin: ${avail:.2f}")
                 return False
 
             score  = getattr(sig, "score", 5.5)
@@ -742,7 +790,7 @@ class TradeExecutor:
                             # Close immediately rather than trade at unintended risk
                             print(f"  [EX] ⚠️ Leverage {pos_lev}x exceeds MAX {MAX_LEVERAGE}x — closing position")
                             self.client.close_position(symbol, hold_side)
-                            tg(f"⚠️ <b>Trade aborted — {symbol}</b>\n"
+                            self.tg(f"⚠️ <b>Trade aborted — {symbol}</b>\n"
                                f"Bitget set {pos_lev}x instead of {leverage}x\n"
                                f"Position closed to protect risk limits.")
                             return False
@@ -771,7 +819,7 @@ class TradeExecutor:
                     self.client.close_position(symbol, hold_side)
                 except Exception:
                     pass
-                tg(f"🚨 <b>TRADE CLOSED — SL could not be placed</b>\n{symbol} closed to protect capital.")
+                self.tg(f"🚨 <b>TRADE CLOSED — SL could not be placed</b>\n{symbol} closed to protect capital.")
                 return False
 
             # Step 4: Hybrid exit — fixed TP on 50%, trailing stop on remaining 50%
@@ -819,7 +867,7 @@ class TradeExecutor:
                     print(f"  [EX] ✅ Fixed TP1 limit: {close_side} {qty_tp1} @ {_fp(tp1)}")
                 except Exception as _tp1e:
                     print(f"  [EX] ⚠️ TP1 limit order FAILED: {_tp1e}")
-                    tg(f"⚠️ <b>TP1 failed — {symbol}</b>\n{str(_tp1e)[:200]}\nSL still protects the position.")
+                    self.tg(f"⚠️ <b>TP1 failed — {symbol}</b>\n{str(_tp1e)[:200]}\nSL still protects the position.")
             else:
                 # Too small to split — place ONE fixed TP for the full position
                 # instead of leaving no take-profit order at all.
@@ -833,7 +881,7 @@ class TradeExecutor:
                     print(f"  [EX] ✅ Full-position TP limit: {close_side} {qty} @ {_fp(tp1)}")
                 except Exception as _tp1e:
                     print(f"  [EX] ⚠️ Full-position TP order FAILED: {_tp1e}")
-                    tg(f"⚠️ <b>TP failed — {symbol}</b>\n{str(_tp1e)[:200]}\nSL still protects the position.")
+                    self.tg(f"⚠️ <b>TP failed — {symbol}</b>\n{str(_tp1e)[:200]}\nSL still protects the position.")
 
             # Callback % for the post-TP1 software trail — scales with how far
             # TP1 sits from entry (tighter stops on tighter setups).
@@ -854,15 +902,15 @@ class TradeExecutor:
             )
             with self._lock:
                 self.active_trades[symbol] = trade
-                EXECUTOR_OPEN_SYMBOLS.add(symbol)
+                self.open_symbols.add(symbol)
 
-            tg(self._fmt_open(trade, balance, qty * actual_price))
+            self.tg(self._fmt_open(trade, balance, qty * actual_price))
             print(f"  [EX] Trade opened ✅")
             return True
 
         except Exception as e:
             print(f"  [EX] Open trade error: {e}")
-            tg(f"⚠️ <b>Trade execution error</b>\n{symbol} {direction}\n{str(e)[:200]}")
+            self.tg(f"⚠️ <b>Trade execution error</b>\n{symbol} {direction}\n{str(e)[:200]}")
             return False
 
     def _monitor_loop(self):
@@ -952,7 +1000,7 @@ class TradeExecutor:
                     trade.sw_trail_locked = True
                     print(f"  [SW-TRAIL] {trade.symbol}: armed at peak +{trade.peak_profit_pct:.2f}% "
                           f"— trailing {trade.trail_callback_pct}% behind price")
-                    tg(f"🛡️ <b>SW Trail Armed — {trade.symbol}</b>\n"
+                    self.tg(f"🛡️ <b>SW Trail Armed — {trade.symbol}</b>\n"
                        f"Peak +{trade.peak_profit_pct:.1f}% — now trailing "
                        f"{trade.trail_callback_pct}% behind the peak (pre-TP1)\n"
                        f"<i>{_now()}</i>")
@@ -993,7 +1041,7 @@ class TradeExecutor:
                     print(f"  [EX] TP1 crossed on {trade.symbol} — moving SL to break-even, "
                           f"activating {trade.trail_callback_pct}% software trail")
                     self._move_sl(trade, be_target, "TP1 hit → break-even")
-                    tg(f"✅ <b>TP1 CROSSED — {trade.symbol}</b>\n"
+                    self.tg(f"✅ <b>TP1 CROSSED — {trade.symbol}</b>\n"
                        f"Price {_fp(current_price)} reached TP1 {_fp(trade.tp1)}\n"
                        f"🎯 SL moved to {_fp(be_target)} — runner now on "
                        f"{trade.trail_callback_pct}% software trail\n"
@@ -1045,7 +1093,7 @@ class TradeExecutor:
             trade.sl_order_id = new_sl.get("orderId", "") if new_sl else ""
             trade.sl          = new_sl_price
             print(f"  [EX] SL moved to {new_sl_price} ({reason})")
-            tg(f"🔒 <b>SL moved</b> — {trade.symbol}\n{reason}: SL → {_fp(new_sl_price)}")
+            self.tg(f"🔒 <b>SL moved</b> — {trade.symbol}\n{reason}: SL → {_fp(new_sl_price)}")
         except Exception as e:
             print(f"  [EX] SL move failed: {e}")
 
@@ -1068,17 +1116,17 @@ class TradeExecutor:
         # It polls the signals DB and marks WIN/LOSS independently.
         print(f"  [ML] Trade closed: {trade.symbol} {outcome} {r_multiple:.2f}R")
 
-        tg(self._fmt_close(trade, equity_now, total_pnl))
+        self.tg(self._fmt_close(trade, equity_now, total_pnl))
         with self._lock:
             self.active_trades.pop(trade.symbol, None)
-            EXECUTOR_OPEN_SYMBOLS.discard(trade.symbol)
+            self.open_symbols.discard(trade.symbol)
 
     def _handle_timeout(self, trade: ActiveTrade):
         print(f"  [EX] 48h timeout on {trade.symbol}")
         self.client.cancel_tpsl_orders(trade.symbol)
         time.sleep(0.5)
         self.client.close_position(trade.symbol, trade.hold_side)
-        tg(f"⏰ <b>48h TIMEOUT</b> — {trade.symbol}\nPosition closed at market.")
+        self.tg(f"⏰ <b>48h TIMEOUT</b> — {trade.symbol}\nPosition closed at market.")
         time.sleep(2)
         self._handle_close(trade)
 
@@ -1120,7 +1168,7 @@ class TradeExecutor:
             trail_line = (f"🏃 <b>Trail</b> {t.trail_callback_pct}% software callback on runner (50%) — "
                           f"activates after TP1\n")
         return (
-            f"{_BOT_NAME} <b>TRADE OPENED — {t.symbol}</b>\n"
+            f"{_BOT_NAME} · {self.label} <b>TRADE OPENED — {t.symbol}</b>\n"
             f"{t.confidence} · Score {t.score:.1f} · {t.session}\n\n"
             f"<b>Entry</b>     {_fp(t.entry_price)}\n"
             f"<b>Direction</b> {t.direction} · <b>{t.leverage}x</b>\n"
@@ -1140,7 +1188,7 @@ class TradeExecutor:
         hold_h  = (time.time() - t.open_time) / 3600
         pnl_pct = total_pnl / t.entry_equity * 100 if t.entry_equity > 0 else 0
         return (
-            f"{_BOT_NAME} {emoji} <b>TRADE CLOSED — {outcome}</b>\n"
+            f"{_BOT_NAME} · {self.label} {emoji} <b>TRADE CLOSED — {outcome}</b>\n"
             f"{t.symbol} {t.direction}\n\n"
             f"Entry:  {_fp(t.entry_price)}\n"
             f"P&L:    <b>${sign}{total_pnl:.2f} ({sign}{pnl_pct:.2f}%)</b>\n"
@@ -1195,19 +1243,15 @@ def _calc_leverage(score: float, atr_pct: float) -> int:
     return min(base_lev, MAX_LEVERAGE)
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  SINGLETON
-# ══════════════════════════════════════════════════════════════════════
-EXECUTOR_OPEN_SYMBOLS: set = set()
-executor = TradeExecutor()
-
-
 if __name__ == "__main__":
-    print("Testing Bitget connection...")
-    client = BitgetClient()
-    if not BITGET_API_KEY:
-        print("No API key — set BITGET_API_KEY in .env")
-    else:
+    print("Testing Bitget connection(s)...")
+    accounts = load_account_configs()
+    if not accounts:
+        print("No API key — set BITGET_API_KEY (or BITGET_API_KEY_1) in .env")
+    for account in accounts:
+        print(f"\n[{account.label}]")
+        client = BitgetClient(account.bitget_api_key, account.bitget_secret_key,
+                              account.bitget_passphrase)
         try:
             bal = client.get_balance()
             eq  = client.get_total_equity()
