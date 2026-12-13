@@ -227,7 +227,8 @@ def init_db():
         entry REAL, sl REAL, tp REAL, atr REAL,
         {', '.join(f"{f} REAL" for f in ML_FEATURES)},
         ml_prob REAL, score REAL,
-        outcome TEXT, pnl_pct REAL, hold_min REAL
+        outcome TEXT, pnl_pct REAL, hold_min REAL,
+        source TEXT, executed REAL, exit_price REAL, r_mult REAL, net_pnl_usd REAL
     )""")
     conn.execute("""CREATE TABLE IF NOT EXISTS ml_params (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -244,31 +245,58 @@ def init_db():
                 print(f"  [DB] Migrated: added column '{col}' to signals table")
             except Exception as _e:
                 pass  # column may already exist in some edge cases
+    # v3.1 columns: strategy source, whether it was actually executed, and the
+    # realised result (net of fees) reported by the executor on close.
+    for col, typ in [("source", "TEXT"), ("executed", "REAL"), ("exit_price", "REAL"),
+                     ("r_mult", "REAL"), ("net_pnl_usd", "REAL")]:
+        if col not in existing:
+            try:
+                conn.execute(f"ALTER TABLE signals ADD COLUMN {col} {typ}")
+                print(f"  [DB] Migrated: added column '{col}' to signals table")
+            except Exception:
+                pass
     conn.commit(); conn.close()
 
-def log_signal(data: dict):
+# Rows the ML trains on / counts toward ML_MIN_SAMPLES. Rows written before
+# v3.1 have source NULL: they include signals that were never executed and
+# were labelled from the ticker 10 minutes later, so they are excluded.
+_ML_ROWS_SQL = ("outcome IN ('WIN','LOSS') AND source IN ('REVERSAL','CASCADE')")
+
+def log_signal(data: dict) -> int:
+    """Insert a signal row; returns its id (0 on failure)."""
     try:
         conn = sqlite3.connect(DB_PATH)
         cols = ",".join(data.keys())
         vals = ",".join(["?"] * len(data))
-        conn.execute(f"INSERT INTO signals ({cols}) VALUES ({vals})", list(data.values()))
-        conn.commit(); conn.close()
+        cur  = conn.execute(f"INSERT INTO signals ({cols}) VALUES ({vals})", list(data.values()))
+        conn.commit(); row_id = cur.lastrowid; conn.close()
+        return row_id or 0
     except Exception as e:
         print(f"  [DB] log error: {e}")
+        return 0
 
-def update_outcome(sig_id: int, outcome: str, pnl: float, hold: float):
+def update_outcome(sig_id: int, outcome: str, pnl: float, hold: float,
+                   exit_price: float = None, r_mult: float = None,
+                   net_pnl_usd: float = None) -> bool:
+    """Label a signal once. Returns False if it was already labelled (e.g. the
+    same signal executed on several accounts — the first close wins)."""
     try:
         conn = sqlite3.connect(DB_PATH)
-        conn.execute("UPDATE signals SET outcome=?,pnl_pct=?,hold_min=? WHERE id=?",
-                     (outcome, pnl, hold, sig_id))
-        conn.commit(); conn.close()
-    except: pass
+        cur = conn.execute(
+            "UPDATE signals SET outcome=?,pnl_pct=?,hold_min=?,exit_price=?,"
+            "r_mult=?,net_pnl_usd=? WHERE id=? AND outcome IS NULL",
+            (outcome, pnl, hold, exit_price, r_mult, net_pnl_usd, sig_id))
+        conn.commit(); changed = cur.rowcount > 0; conn.close()
+        return changed
+    except Exception as e:
+        print(f"  [DB] update error: {e}")
+        return False
 
 def count_completed():
     try:
         conn = sqlite3.connect(DB_PATH)
         n = conn.execute(
-            "SELECT COUNT(*) FROM signals WHERE outcome IS NOT NULL").fetchone()[0]
+            f"SELECT COUNT(*) FROM signals WHERE {_ML_ROWS_SQL}").fetchone()[0]
         conn.close(); return n
     except: return 0
 
@@ -321,14 +349,23 @@ def get_ohlcv_analysis(symbol: str, timeframe: str = "15m", limit: int = 60) -> 
     """
     try:
         ohlcv = _ex.fetch_ohlcv(_sym(symbol), timeframe, limit=limit)
-        if len(ohlcv) < 20:
+        if len(ohlcv) < 22:
             return {}
 
-        opens  = [k[1] for k in ohlcv]
-        highs  = [k[2] for k in ohlcv]
-        lows   = [k[3] for k in ohlcv]
-        closes = [k[4] for k in ohlcv]
-        vols   = [k[5] for k in ohlcv]
+        # The exchange returns the still-forming candle last. Indicators are
+        # computed on CLOSED candles only, so a signal can't appear and then
+        # vanish within the same bar. The live price (forming close) is kept
+        # separately for entry/SL/TP placement, and the full arrays (including
+        # the forming candle) are returned for the swing/sweep/cascade logic,
+        # which already indexes [-2] as "last closed".
+        live_price = ohlcv[-1][4]
+        closed     = ohlcv[:-1]
+
+        opens  = [k[1] for k in closed]
+        highs  = [k[2] for k in closed]
+        lows   = [k[3] for k in closed]
+        closes = [k[4] for k in closed]
+        vols   = [k[5] for k in closed]
 
         # RSI14
         gains, losses = [], []
@@ -350,7 +387,7 @@ def get_ohlcv_analysis(symbol: str, timeframe: str = "15m", limit: int = 60) -> 
             )
             trs.append(tr)
         atr = sum(trs) / 14
-        atr_pct = atr / closes[-1] if closes[-1] > 0 else 0.01
+        atr_pct = atr / live_price if live_price > 0 else 0.01
 
         # Volume spike: last candle vs 20-bar average
         avg_vol = sum(vols[-21:-1]) / 20 if len(vols) >= 21 else sum(vols) / len(vols)
@@ -379,11 +416,11 @@ def get_ohlcv_analysis(symbol: str, timeframe: str = "15m", limit: int = 60) -> 
             "vol_spike":        round(vol_spike, 2),
             "upper_wick_ratio": round(upper_wick_ratio, 3),
             "lower_wick_ratio": round(lower_wick_ratio, 3),
-            "close":            closes[-1],
-            # Raw arrays for swing detection — no extra API call needed
-            "highs":  highs,
-            "lows":   lows,
-            "closes": closes,
+            "close":            live_price,
+            # Raw arrays (forming candle included) for swing/sweep detection
+            "highs":  [k[2] for k in ohlcv],
+            "lows":   [k[3] for k in ohlcv],
+            "closes": [k[4] for k in ohlcv],
         }
     except Exception as e:
         if VERBOSE: print(f"  [OHLCV err] {symbol} {timeframe}: {e}")
@@ -430,15 +467,15 @@ def get_mtf_analysis(symbol: str, direction: str) -> dict:
             closes = [k[4] for k in ohlcv_5m]
             vols   = [k[5] for k in ohlcv_5m]
 
-            # RSI14 on 5m
-            gains = [max(closes[i]-closes[i-1], 0) for i in range(-14, 0)]
-            losses= [max(closes[i-1]-closes[i], 0) for i in range(-14, 0)]
+            # RSI14 on 5m — closed candles only ([-1] is still forming)
+            gains = [max(closes[i]-closes[i-1], 0) for i in range(-15, -1)]
+            losses= [max(closes[i-1]-closes[i], 0) for i in range(-15, -1)]
             avg_g = sum(gains)/14; avg_l = sum(losses)/14
             result["rsi_5m"] = round(
                 100 - (100/(1 + avg_g/avg_l)) if avg_l > 0 else 50.0, 1)
 
             # Volume spike on 5m (last closed candle vs 20-bar avg)
-            avg_vol = sum(vols[-21:-1])/20
+            avg_vol = sum(vols[-22:-2])/20
             result["vol_spike_5m"] = round(vols[-2]/avg_vol if avg_vol > 0 else 1.0, 2)
 
             # Wick ratios on 5m (use [-2] = last closed candle)
@@ -810,6 +847,8 @@ def get_btc_regime() -> dict:
         print(f"  [Regime] BTC ${closes[-1]:,.0f} vs MA200 ${ma200:,.0f} → {regime}")
     except Exception as e:
         print(f"  [Regime err] {e}")
+    return _btc_regime_cache
+
 # ══════════════════════════════════════════════════════════════════
 #  REALISED VOLATILITY & REGIME (Yang-Zhang estimator)
 # ══════════════════════════════════════════════════════════════════
@@ -924,9 +963,6 @@ def get_scaled_thresholds() -> dict:
         "regime":         vol["regime"],
         "daily_rv_pct":   round(vol["daily_rv"] * 100, 2),
     }
-
-
-    return _btc_regime_cache
 
 # ══════════════════════════════════════════════════════════════════
 #  HTF BIAS (1h EMA20 + RSI — refreshed every 30 min)
@@ -1108,7 +1144,7 @@ def retrain_ml(db_path, models_dir, mode):
         import pickle
 
         conn = sqlite3.connect(db_path)
-        df   = pd.read_sql("SELECT * FROM signals WHERE outcome IS NOT NULL", conn)
+        df   = pd.read_sql(f"SELECT * FROM signals WHERE {_ML_ROWS_SQL}", conn)
         conn.close()
 
         if len(df) < ML_MIN_SAMPLES:
@@ -1192,6 +1228,9 @@ class Scanner:
         self.last_summary = 0
         self.executors    = []
         self._init_exec()
+        for ex in self.executors:
+            ex.close_callbacks.append(self._on_trade_closed)
+        self._attach_recovered_trades()
         load_ml_models()
 
     def _init_exec(self):
@@ -1505,8 +1544,9 @@ class Scanner:
                 **{k: round(float(v), 6) for k, v in features.items()},
                 "ml_prob": round(prob, 4), "score": round(score, 2),
                 "outcome": None, "pnl_pct": None, "hold_min": None,
+                "source": "CASCADE",
             }
-            log_signal(db_row)
+            # Logged by _fire() only once an executor has actually opened it.
 
             # Set cooldown immediately — before _fire() — so even if
             # execution fails the cascade doesn't immediately re-trigger
@@ -1529,6 +1569,7 @@ class Scanner:
                 "swept": swept, "sweep_level": round(sweep_level, 4),
                 "signal_type": "CASCADE",
                 "cascade_usd": cascade_usd, "cascade_n": cascade_n,
+                "_db_row": db_row,
             }
 
         except Exception as e:
@@ -1782,8 +1823,9 @@ class Scanner:
                 **{k: round(float(v), 6) for k, v in features.items()},
                 "ml_prob": round(prob, 4), "score": round(score, 2),
                 "outcome": None, "pnl_pct": None, "hold_min": None,
+                "source": "REVERSAL",
             }
-            log_signal(db_row)
+            # Logged by _fire() only once an executor has actually opened it.
 
             return {
                 "symbol": symbol, "direction": direction,
@@ -1795,6 +1837,7 @@ class Scanner:
                 "funding": round(funding, 5), "ml_prob": round(prob, 3),
                 "score": round(score, 2), "is_liq": is_liq,
                 "swept": swept, "sweep_level": round(sweep_level, 4),
+                "_db_row": db_row,
             }
 
         except Exception as e:
@@ -1867,10 +1910,12 @@ class Scanner:
               f"OB={sig['ob_ratio']} score={sig['score']} "
               f"{'🚨LIQ' if sig.get('is_liq') else ''}")
 
+        ex_symbol = sig["symbol"].replace("USDT", "/USDT")
+        opened    = []
         for executor in self.executors:
             try:
-                executor.on_signal(Signal(
-                    symbol    = sig["symbol"].replace("USDT", "/USDT"),
+                ok = executor.on_signal(Signal(
+                    symbol    = ex_symbol,
                     direction = sig["direction"],
                     entry     = sig["entry"],
                     sl        = sig["sl"],
@@ -1891,24 +1936,84 @@ class Scanner:
                         f"Score {sig['score']}",
                     ],
                 ))
+                if ok:
+                    opened.append(executor)
             except Exception as e:
                 print(f"  Executor [{executor.label}] err: {e}")
+        self._record_signal(sig.get("_db_row"), ex_symbol, opened)
+
+    def _record_signal(self, db_row: dict, ex_symbol: str, opened: list):
+        """
+        Write a signal row only if it became a real trade (or, with no
+        executors configured, as a paper signal). Rejected signals — max
+        positions, same symbol open, opposite side open, funding — used to be
+        logged too and then labelled from the ticker ~10 min later, which
+        polluted the ML training set with trades that never happened.
+        """
+        if db_row is None:
+            return
+        if self.executors and not opened:
+            print(f"  [DB] {ex_symbol} not executed on any account — not logged")
+            return
+        row = dict(db_row)
+        row["executed"] = 1.0 if opened else 0.0
+        if opened:
+            t = opened[0].active_trades.get(ex_symbol)
+            if t and t.entry_price > 0:
+                row["entry"] = t.entry_price   # actual fill, not the scan price
+        sig_id = log_signal(row)
+        for ex in opened:
+            t = ex.active_trades.get(ex_symbol)
+            if t:
+                t.signal_id = sig_id
+
+    def _on_trade_closed(self, trade, result: dict):
+        """Executor close callback — labels the signal from the realised,
+        fee-inclusive result instead of a ticker read."""
+        sig_id = getattr(trade, "signal_id", 0)
+        if not sig_id:
+            return
+        net   = result.get("net_pnl_usd", 0.0)
+        hold  = (time.time() - trade.open_time) / 60
+        label = "WIN" if net > 0 else "LOSS"
+        if update_outcome(sig_id, label, result.get("pnl_pct", 0.0), hold,
+                          exit_price=result.get("exit"), r_mult=result.get("r_mult"),
+                          net_pnl_usd=net):
+            print(f"  [Outcome] {label} #{sig_id} {trade.symbol} "
+                  f"{result.get('r_mult', 0):+.2f}R ${net:+.2f} ({result.get('source')})")
+
+    def _attach_recovered_trades(self):
+        """After a restart, re-link positions recovered from Bitget to their
+        open signal rows so the close callback can label them."""
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            for ex in self.executors:
+                for t in ex.active_trades.values():
+                    if getattr(t, "signal_id", 0):
+                        continue
+                    row = conn.execute(
+                        "SELECT id FROM signals WHERE outcome IS NULL AND executed=1 "
+                        "AND symbol=? AND direction=? ORDER BY id DESC LIMIT 1",
+                        (t.symbol.replace("/", ""), t.direction)).fetchone()
+                    if row:
+                        t.signal_id = row[0]
+                        print(f"  [DB] Re-linked recovered {t.symbol} to signal #{row[0]}")
+            conn.close()
+        except Exception as e:
+            print(f"  [DB] re-link error: {e}")
 
     # ── OUTCOME TRACKER ────────────────────────────────────────────
     def _track_outcomes(self):
         """
         Background thread. Polls every 60s, marks WIN/LOSS on completed signals.
 
-        Resolution priority:
-        1. Position gone from Bitget (closed by trailing stop, SL, TP, or manually)
-           → fetch actual exit price from ticker, compute real PnL
-        2. Price hit stored TP level → WIN
-        3. Price hit stored SL level → LOSS
-        4. Signal older than MAX_HOLD_M minutes → resolve at current price
-
-        Using Bitget position check as primary resolver means trailing stop
-        closes are correctly captured — previously these sat unresolved forever
-        because the exit price was between SL and TP.
+        Executed trades are labelled by the executor's close callback
+        (_on_trade_closed) from Bitget's realised result. This thread only:
+        1. Resolves executed rows the callback missed (bot was down when the
+           position closed) from Bitget position history; rows that can't be
+           resolved after 72h are marked UNKNOWN and excluded from ML.
+        2. Labels paper signals (no executors configured) by TP / SL / expiry
+           at MAX_HOLD_M, net of estimated taker fees.
         """
         print("  [OutcomeTracker] started")
         _seen         = set()   # fully resolved — never re-check
@@ -1948,19 +2053,56 @@ class Scanner:
 
                 conn      = sqlite3.connect(DB_PATH)
                 open_sigs = conn.execute(
-                    "SELECT id, symbol, direction, entry, sl, tp, ts "
+                    "SELECT id, symbol, direction, entry, sl, tp, ts, executed "
                     "FROM signals WHERE outcome IS NULL"
                 ).fetchall()
                 conn.close()
 
-                for sig_id, symbol, direction, entry, sl, tp, ts_str in open_sigs:
+                tracked_ids = {getattr(t, "signal_id", 0)
+                               for ex in self.executors
+                               for t in list(ex.active_trades.values())}
+                fetch_ok = getattr(self, "_last_pos_fetch_ok", False)
+
+                for sig_id, symbol, direction, entry, sl, tp, ts_str, executed in open_sigs:
                     if sig_id in _seen: continue
                     try:
                         ts      = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
                         age_min = (datetime.now(timezone.utc) - ts).total_seconds() / 60
                     except:
-                        age_min = 0
+                        ts, age_min = None, 0
 
+                    # ── Executed trades ───────────────────────────────────
+                    # Normally labelled by the executor's close callback with
+                    # Bitget's realised, fee-inclusive result. This is only a
+                    # fallback for positions that closed while the bot was
+                    # down or were never re-linked after a restart.
+                    if executed == 1:
+                        if (age_min < 15 or sig_id in tracked_ids or not fetch_ok
+                                or f"{symbol}:{direction}" in _open_on_ex):
+                            continue
+                        opened_at = ts.timestamp() if ts else time.time() - 86400
+                        result = None
+                        for ex in self.executors:
+                            result = ex.fetch_close_result(
+                                symbol.replace("USDT", "/USDT"), direction, opened_at)
+                            if result:
+                                break
+                        if result:
+                            net = result["net_pnl_usd"]
+                            update_outcome(sig_id, "WIN" if net > 0 else "LOSS",
+                                           result["pnl_pct"], age_min,
+                                           exit_price=result["exit"], net_pnl_usd=net)
+                            print(f"  [Outcome] #{sig_id} {symbol} resolved from "
+                                  f"position history: ${net:+.2f}")
+                            _seen.add(sig_id)
+                        elif age_min > 72 * 60:
+                            # Can't find the close anywhere — keep it out of
+                            # the ML set rather than guessing a label.
+                            update_outcome(sig_id, "UNKNOWN", None, age_min)
+                            _seen.add(sig_id)
+                        continue
+
+                    # ── Paper signals (no executors) and legacy rows ──────
                     if sl == 0 or tp == 0: continue
                     if age_min < 2:        continue
 
@@ -1971,73 +2113,31 @@ class Scanner:
                     except:
                         continue
 
-                    # ── Primary: position closed on Bitget ────────────────
-                    # Guards:
-                    # 1. Signal must be recent (< 24h) — old orphaned signals
-                    #    from previous sessions resolve via expiry, not position check
-                    # 2. _open_on_ex must have been fetched successfully (len > 0 OR
-                    #    we explicitly know exchange has no positions). If the fetch
-                    #    failed and returned empty set, we skip this check entirely
-                    #    to avoid false closes on API errors.
-                    # 3. age_min >= 10 — give the position time to appear on exchange
-                    pos_key = f"{symbol}:{direction}"
-                    fetch_succeeded = hasattr(self, '_last_pos_fetch_ok') and self._last_pos_fetch_ok
-                    recent_signal   = age_min < 1440  # only signals from last 24h
-                    position_closed = (fetch_succeeded and
-                                       recent_signal and
-                                       age_min >= 10 and
-                                       pos_key not in _open_on_ex)
-
-                    if position_closed:
-                        pnl = ((price - entry) / entry if direction == "LONG"
-                               else (entry - price) / entry)
-                        outcome = "WIN" if pnl > 0 else "LOSS"
-                        update_outcome(sig_id, outcome, pnl, age_min)
-                        _seen.add(sig_id)
-                        marker = "✅ WIN " if pnl > 0 else "❌ LOSS"
-                        print(f"  [Outcome] {marker} {symbol} "
-                              f"{pnl*100:+.2f}% in {age_min:.0f}m "
-                              f"(closed on exchange)")
-                        # Send Telegram close notification
-                        # This covers cases where the executor missed the close
-                        # (position closed by Bitget SL/TP before executor recovered it)
-                        emoji = "🏆" if pnl > 0 else "🛑"
-                        result = "WIN" if pnl > 0 else "LOSS"
-                        sign = "+" if pnl >= 0 else ""
-                        tg(f"{BOT_NAME} {emoji} <b>TRADE CLOSED — {result}</b>\n"
-                           f"{symbol} {direction}\n\n"
-                           f"Entry:  ${entry:.6g}\n"
-                           f"Exit:   ${price:.6g}\n"
-                           f"P&L:    <b>{sign}{pnl*100:.2f}%</b>\n"
-                           f"Hold:   {age_min:.0f}min\n"
-                           f"<i>via outcome tracker</i>")
-                        continue
-
-                    # ── Secondary: price-based checks ─────────────────────
                     hit_tp  = (direction == "LONG"  and price >= tp) or \
                               (direction == "SHORT" and price <= tp)
                     hit_sl  = (direction == "LONG"  and price <= sl) or \
                               (direction == "SHORT" and price >= sl)
                     expired = age_min >= MAX_HOLD_M
+                    fees    = 2 * 0.0006   # taker in + out
 
                     if hit_tp:
-                        pnl = abs(tp - entry) / entry
-                        update_outcome(sig_id, "WIN", pnl, age_min)
+                        pnl = abs(tp - entry) / entry - fees
+                        update_outcome(sig_id, "WIN", pnl, age_min, exit_price=tp)
                         _seen.add(sig_id)
-                        print(f"  [Outcome] ✅ WIN  {symbol} +{pnl*100:.2f}% in {age_min:.0f}m (TP hit)")
+                        print(f"  [Outcome] ✅ WIN  {symbol} {pnl*100:+.2f}% in {age_min:.0f}m (TP hit, paper)")
                     elif hit_sl:
-                        pnl = -abs(sl - entry) / entry
-                        update_outcome(sig_id, "LOSS", pnl, age_min)
+                        pnl = -abs(sl - entry) / entry - fees
+                        update_outcome(sig_id, "LOSS", pnl, age_min, exit_price=sl)
                         _seen.add(sig_id)
-                        print(f"  [Outcome] ❌ LOSS {symbol} {pnl*100:.2f}% in {age_min:.0f}m (SL hit)")
+                        print(f"  [Outcome] ❌ LOSS {symbol} {pnl*100:.2f}% in {age_min:.0f}m (SL hit, paper)")
                     elif expired:
                         pnl = ((price - entry) / entry if direction == "LONG"
-                               else (entry - price) / entry)
+                               else (entry - price) / entry) - fees
                         outcome = "WIN" if pnl > 0 else "LOSS"
-                        update_outcome(sig_id, outcome, pnl, age_min)
+                        update_outcome(sig_id, outcome, pnl, age_min, exit_price=price)
                         _seen.add(sig_id)
                         print(f"  [Outcome] ⏱ EXP  {symbol} {outcome} "
-                              f"{pnl*100:+.2f}% after {age_min:.0f}m")
+                              f"{pnl*100:+.2f}% after {age_min:.0f}m (paper)")
 
             except Exception as e:
                 print(f"  [OutcomeTracker err] {e}")
@@ -2055,7 +2155,20 @@ class Scanner:
             all_t = conn.execute(
                 "SELECT COUNT(*), SUM(outcome='WIN'), SUM(pnl_pct) "
                 "FROM signals WHERE outcome IS NOT NULL").fetchone()
+            # Realised, fee-inclusive results per strategy (executed trades only)
+            per_src = conn.execute(
+                "SELECT source, COUNT(*), SUM(outcome='WIN'), AVG(r_mult), "
+                "SUM(net_pnl_usd) FROM signals "
+                "WHERE executed=1 AND outcome IN ('WIN','LOSS') "
+                "GROUP BY source ORDER BY source").fetchall()
             conn.close()
+            strat_lines = "".join(
+                f"\n{src or '?'}: {cnt} trades | "
+                f"{(wins or 0) / cnt * 100:.0f}% win | "
+                f"avg {(avg_r or 0):+.2f}R | ${(net or 0):+.2f}"
+                for src, cnt, wins, avg_r, net in per_src if cnt)
+            if strat_lines:
+                strat_lines = "\n\n<b>Realised by strategy</b>" + strat_lines
 
             n, w, l, avg = row[0] or 0, row[1] or 0, row[2] or 0, row[3] or 0
             at, aw, ap   = all_t[0] or 0, all_t[1] or 0, all_t[2] or 0
@@ -2073,7 +2186,8 @@ class Scanner:
                     f"{BOT_NAME} · {executor.label} <b>Daily Summary — {today}</b>\n\n"
                     f"💰 Wallet: <b>{bal} USDT</b>\n\n"
                     f"Today: {n} trades | {w}W/{l}L | avg {(avg or 0)*100:+.2f}%\n"
-                    f"All time: {at} trades | {aw}W | total {(ap or 0)*100:+.2f}%\n\n"
+                    f"All time: {at} trades | {aw}W | total {(ap or 0)*100:+.2f}%"
+                    f"{strat_lines}\n\n"
                     f"ML: {ml_line} | Regime: {regime_line}")
         except Exception as e:
             print(f"  [Summary err] {e}")
@@ -2090,6 +2204,13 @@ class Scanner:
               f"TP: ≥2:1 R/R")
         print(f"  DB: {DB_PATH}")
         print(f"{'='*60}\n")
+
+        if os.path.realpath(_DATA_DIR).startswith("/tmp"):
+            msg = (f"⚠️ <b>Signal DB is on ephemeral storage</b> ({DB_PATH})\n"
+                   f"Trade history and ML progress are wiped on every redeploy. "
+                   f"Mount a Railway volume at /app/data (or set DATA_DIR).")
+            print("  " + msg.replace("<b>", "").replace("</b>", ""))
+            tg(msg)
 
         print("  Testing connectivity...")
         try:
@@ -2474,7 +2595,7 @@ def _q_get_htf_bias() -> str:
 
 
 def _q_score(sym_binance: str, df1h: pd.DataFrame, df4h: pd.DataFrame,
-             df1d: pd.DataFrame) -> dict | None:
+             df1d: pd.DataFrame, live_price: float = None) -> dict | None:
     """
     Score a symbol using multi-timeframe confluence.
     Returns signal dict compatible with _fire_quant(), or None.
@@ -2487,6 +2608,9 @@ def _q_score(sym_binance: str, df1h: pd.DataFrame, df4h: pd.DataFrame,
       SMC (sweep bonus)                   → entry timing
 
     MIN_SCORE for quant signals = 6.5 (same threshold as reversal bot).
+
+    The dataframes must contain CLOSED candles only (the caller drops the
+    forming bar). live_price is the current price used for entry/SL/TP.
     """
     _f = lambda v, d=0.0: d if v is None or (isinstance(v, float) and v != v) else float(v)
     _b = lambda v: bool(v) if v is not None else False
@@ -2495,7 +2619,7 @@ def _q_score(sym_binance: str, df1h: pd.DataFrame, df4h: pd.DataFrame,
     r4 = df4h.iloc[-1]
     rd = df1d.iloc[-1]
 
-    price = _f(r1["Close"])
+    price = _f(live_price) if live_price else _f(r1["Close"])
     if price <= 0:
         return None
 
@@ -2645,22 +2769,26 @@ def _q_score(sym_binance: str, df1h: pd.DataFrame, df4h: pd.DataFrame,
     if atr <= 0:
         atr = price * 0.012
 
-    SL_M  = 1.5; TP1_M = 1.0; TP2_M = 3.5; TP3_M = 5.0
-    MIN_SL_PCT = 0.02
+    # SL = 1.5 ATR, capped at 2% from entry (MAX_SL_PCT is a cap, not a floor).
+    # TP1 = 1R (was 1 ATR = 0.67R, which paid less on the half closed at TP1
+    # than a full stop-out costs).
+    SL_M  = 1.5; TP2_M = 3.5; TP3_M = 5.0
+    MAX_SL_PCT = 0.02
 
     if direction == "LONG":
-        sl  = round(max(price - atr * SL_M,  price * (1 - MIN_SL_PCT)), 8)
-        tp1 = round(price + atr * TP1_M, 8)
-        tp2 = round(price + atr * TP2_M, 8)
-        tp3 = round(price + atr * TP3_M, 8)
+        sl   = round(max(price - atr * SL_M,  price * (1 - MAX_SL_PCT)), 8)
+        risk = abs(price - sl)
+        tp1  = round(price + risk, 8)
+        tp2  = round(price + atr * TP2_M, 8)
+        tp3  = round(price + atr * TP3_M, 8)
     else:
-        sl  = round(min(price + atr * SL_M,  price * (1 + MIN_SL_PCT)), 8)
-        tp1 = round(price - atr * TP1_M, 8)
-        tp2 = round(price - atr * TP2_M, 8)
-        tp3 = round(price - atr * TP3_M, 8)
+        sl   = round(min(price + atr * SL_M,  price * (1 + MAX_SL_PCT)), 8)
+        risk = abs(price - sl)
+        tp1  = round(price - risk, 8)
+        tp2  = round(price - atr * TP2_M, 8)
+        tp3  = round(price - atr * TP3_M, 8)
 
     # ── Structure-anchored TP2 (fractal swing) ──────────────────
-    risk = abs(price - sl)
     swing_highs = _q_fractal_highs(df1h, n=2)
     swing_lows  = _q_fractal_lows(df1h,  n=2)
     if direction == "LONG" and swing_highs:
@@ -2746,9 +2874,10 @@ def _fire_quant(self, sig: dict):
     print(f"  📈 QUANT {sig['direction']} {sig['symbol']} "
           f"score={sig['score']} rr={rr}x{'  SWEEP' if sig['has_sweep'] else ''}")
 
+    opened = []
     for executor in self.executors:
         try:
-            executor.on_signal(Signal(
+            ok = executor.on_signal(Signal(
                 symbol    = sig["ex_symbol"],
                 direction = sig["direction"],
                 entry     = sig["entry"],
@@ -2762,8 +2891,21 @@ def _fire_quant(self, sig: dict):
                 regime    = "TRENDING",
                 reasons   = sig["reasons"],
             ))
+            if ok:
+                opened.append(executor)
         except Exception as e:
             print(f"  [QUANT] Executor [{executor.label}] error: {e}")
+
+    # Quant trades were never recorded, so their results couldn't be measured.
+    # Logged with source=QUANT (excluded from the reversal ML set).
+    self._record_signal({
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "symbol": sig["symbol"], "direction": sig["direction"],
+        "entry": sig["entry"], "sl": sig["sl"], "tp": sig["tp2"],
+        "atr": round(sig["atr"], 6), "score": round(sig["score"], 2),
+        "ml_prob": None, "outcome": None, "pnl_pct": None, "hold_min": None,
+        "source": "QUANT",
+    }, sig["ex_symbol"], opened)
 
 
 def _quant_scan_loop(self):
@@ -2811,11 +2953,15 @@ def _quant_scan_loop(self):
                     if df1h is None or df4h is None or df1d is None:
                         continue
 
-                    df1h = _q_enrich(df1h)
-                    df4h = _q_enrich(df4h)
-                    df1d = _q_enrich(df1d)
+                    # Score on closed candles only; the last row of each
+                    # frame is the still-forming bar. Its close is the live
+                    # price used for entry.
+                    live_price = float(df1h["Close"].iloc[-1])
+                    df1h = _q_enrich(df1h.iloc[:-1])
+                    df4h = _q_enrich(df4h.iloc[:-1])
+                    df1d = _q_enrich(df1d.iloc[:-1])
 
-                    sig = _q_score(sym, df1h, df4h, df1d)
+                    sig = _q_score(sym, df1h, df4h, df1d, live_price=live_price)
                     if sig:
                         _fire_quant(self, sig)
                         found += 1

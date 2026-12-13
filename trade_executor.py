@@ -39,6 +39,7 @@ class Signal:
     rr:        float    = 2.0
     regime:    str      = "TRENDING"
     reasons:   list     = None
+    signal_id: int      = 0     # scanner DB row id (set after execution)
 
     def __post_init__(self):
         if self.reasons is None:
@@ -122,6 +123,12 @@ TP3_CLOSE_PCT      = 0.40
 # cycle it tracks the best favourable price and ratchets the SL order up
 # (LONG) / down (SHORT) once the improvement clears SW_TRAIL_MIN_STEP_PCT.
 SW_TRAIL_MIN_STEP_PCT = 0.0015   # 0.15% minimum improvement before re-placing SL
+# Trail callback = the trade's own initial risk (1R), clamped to these bounds.
+# Previously it was 0.6x the TP1 distance clamped to 1-3%, which on 0.8% stops
+# trailed further behind the peak than the whole initial risk.
+TRAIL_MIN_PCT      = 0.5
+TRAIL_MAX_PCT      = 3.0
+TAKER_FEE          = 0.0006   # per side; fallback only when Bitget's realised figures are unavailable
 
 MONITOR_INTERVAL   = 10
 ORDER_TIMEOUT      = 30
@@ -426,6 +433,17 @@ class BitgetClient:
             print(f"  close_position error: {e}")
             return False
 
+    def get_position_history(self, symbol: str, start_ms: int) -> list:
+        """Closed-position records (realised pnl, fees, close price) since start_ms."""
+        data = self._request("GET", "/api/v2/mix/position/history-position",
+                             params={"productType": PRODUCT_TYPE,
+                                     "symbol": _bg_symbol(symbol),
+                                     "startTime": str(int(start_ms)),
+                                     "limit": "20"})
+        if isinstance(data, dict):
+            return data.get("list", []) or []
+        return data if isinstance(data, list) else []
+
     def get_order_fills(self, symbol: str, order_id: str) -> list:
         try:
             data = self._request("GET", "/api/v2/mix/order/fill-history",
@@ -466,7 +484,8 @@ class ActiveTrade:
     peak_price:      float = 0.0   # post-TP1 runner: best favourable price seen
     trail_callback_pct: float = 0.0  # post-TP1 runner: software trail callback %
     tp1_full_close:  bool  = False  # True when position was too small to split —
-                                     # the "TP1" order closes 100%, no runner to trail
+                                     # a single TP order at tp2 closes 100%
+    signal_id:       int   = 0      # scanner DB row id, for outcome labelling
 
     @property
     def hold_side(self) -> str:
@@ -529,6 +548,7 @@ class TradeExecutor:
                                              account.bitget_secret_key,
                                              account.bitget_passphrase)
         self.tracker         = DailyTracker()
+        self.close_callbacks: list = []  # fn(trade, result) — called on every close
         self.active_trades: dict = {}   # symbol -> ActiveTrade
         self.open_symbols: set   = set()
         self._lock           = threading.Lock()
@@ -595,12 +615,22 @@ class TradeExecutor:
                         else:
                             rec_tp1 = round(entry - sl_dist * (TP1_MULT / SL_MULT), 8)
                             rec_tp2 = round(entry - sl_dist * (TP2_MULT / SL_MULT), 8)
+                    # Recovered trades used to get trail_callback_pct=0, which
+                    # armed the pre-TP1 trail on the first profitable tick and
+                    # moved the SL to the current price — closing the position
+                    # right after every restart/redeploy. Use the same 1R rule
+                    # as new trades (no trail if the SL couldn't be recovered).
+                    rec_trail = 0.0
+                    if rec_sl > 0 and entry > 0:
+                        rec_trail = round(max(TRAIL_MIN_PCT, min(TRAIL_MAX_PCT,
+                                          abs(entry - rec_sl) / entry * 100)), 2)
                     trade = ActiveTrade(
                         symbol=sym_norm, direction=direction, entry_price=entry,
                         size_total=size, sl=rec_sl, tp1=rec_tp1, tp2=rec_tp2, tp3=0.0,
                         leverage=int(p.get("leverage", 10)), risk_usd=0.0,
                         score=0.0, session="RECOVERED", confidence="recovered",
                         entry_equity=self.client.get_total_equity(),
+                        trail_callback_pct=rec_trail,
                     )
                     self.active_trades[sym_norm] = trade
                     self.open_symbols.add(sym_norm)
@@ -858,6 +888,12 @@ class TradeExecutor:
             close_side = "sell" if direction == "LONG" else "buy"
             tp1_full_close = not can_split
 
+            # TP2 is the signal's real target (≥2R). It used to be shown in
+            # Telegram but never placed, so the runner could only exit on the
+            # trailing stop. Only use it if it lies beyond TP1.
+            tp2_valid = tp2 > 0 and ((direction == "LONG" and tp2 > tp1) or
+                                     (direction == "SHORT" and tp2 < tp1))
+
             if can_split:
                 try:
                     tp1_result   = self.client.place_limit_order(
@@ -868,25 +904,38 @@ class TradeExecutor:
                 except Exception as _tp1e:
                     print(f"  [EX] ⚠️ TP1 limit order FAILED: {_tp1e}")
                     self.tg(f"⚠️ <b>TP1 failed — {symbol}</b>\n{str(_tp1e)[:200]}\nSL still protects the position.")
+                if tp2_valid:
+                    try:
+                        tp2_result   = self.client.place_limit_order(
+                            symbol, close_side, qty_runner, tp2,
+                            reduce_only=True, client_oid=_client_oid("tp2_run"))
+                        tp2_order_id = tp2_result.get("orderId", "") if tp2_result else ""
+                        print(f"  [EX] ✅ Runner TP2 limit: {close_side} {qty_runner} @ {_fp(tp2)}")
+                    except Exception as _tp2e:
+                        print(f"  [EX] ⚠️ TP2 limit order FAILED: {_tp2e} — runner exits on trail only")
             else:
-                # Too small to split — place ONE fixed TP for the full position
-                # instead of leaving no take-profit order at all.
+                # Too small to split — ONE TP for the full position at the real
+                # target (tp2). Previously this sat at tp1 (1R), turning every
+                # small trade into a 1:1 bet. The break-even move at tp1 and the
+                # trail still protect it on the way.
+                full_tp = tp2 if tp2_valid else tp1
                 print(f"  [EX] Position too small to split "
-                      f"(qty={qty} min={min_size}) — full-position TP at {_fp(tp1)}")
+                      f"(qty={qty} min={min_size}) — full-position TP at {_fp(full_tp)}")
                 try:
                     tp1_result   = self.client.place_limit_order(
-                        symbol, close_side, qty, tp1,
-                        reduce_only=True, client_oid=_client_oid("tp1_full"))
+                        symbol, close_side, qty, full_tp,
+                        reduce_only=True, client_oid=_client_oid("tp_full"))
                     tp1_order_id = tp1_result.get("orderId", "") if tp1_result else ""
-                    print(f"  [EX] ✅ Full-position TP limit: {close_side} {qty} @ {_fp(tp1)}")
+                    print(f"  [EX] ✅ Full-position TP limit: {close_side} {qty} @ {_fp(full_tp)}")
                 except Exception as _tp1e:
                     print(f"  [EX] ⚠️ Full-position TP order FAILED: {_tp1e}")
                     self.tg(f"⚠️ <b>TP failed — {symbol}</b>\n{str(_tp1e)[:200]}\nSL still protects the position.")
 
-            # Callback % for the post-TP1 software trail — scales with how far
-            # TP1 sits from entry (tighter stops on tighter setups).
-            atr_pct_for_trail = abs(tp1 - actual_price) / actual_price * 100 if actual_price > 0 else 2.0
-            trail_callback_pct = round(max(1.0, min(3.0, atr_pct_for_trail * 0.6)), 1)
+            # Trail callback = this trade's initial risk (1R) as % of entry.
+            # The trail arms once the trade is up 1R and then never gives back
+            # more than 1R from the peak.
+            risk_pct_for_trail = abs(actual_price - sl) / actual_price * 100 if actual_price > 0 else 1.0
+            trail_callback_pct = round(max(TRAIL_MIN_PCT, min(TRAIL_MAX_PCT, risk_pct_for_trail)), 2)
 
             # Record trade
             trade = ActiveTrade(
@@ -895,10 +944,12 @@ class TradeExecutor:
                 leverage=leverage, risk_usd=risk_usd, score=score,
                 session=getattr(sig, "session", ""),
                 confidence=getattr(sig, "confidence", ""),
-                sl_order_id=sl_order_id, tp2_order_id=tp2_order_id,
+                sl_order_id=sl_order_id, tp1_order_id=tp1_order_id,
+                tp2_order_id=tp2_order_id,
                 entry_equity=self.client.get_total_equity(),
                 trail_callback_pct=trail_callback_pct,
                 tp1_full_close=tp1_full_close,
+                signal_id=getattr(sig, "signal_id", 0),
             )
             with self._lock:
                 self.active_trades[symbol] = trade
@@ -981,7 +1032,7 @@ class TradeExecutor:
             # mechanism (and same per-trade callback %) used post-TP1 —
             # so it locks in a growing share of the peak instead of waiting
             # for a full retrace.
-            if current_price > 0 and not trade.tp1_hit:
+            if current_price > 0 and not trade.tp1_hit and trade.trail_callback_pct > 0:
                 if trade.direction == "SHORT":
                     pnl_pct = (trade.entry_price - current_price) / trade.entry_price * 100
                 else:
@@ -1021,10 +1072,9 @@ class TradeExecutor:
             # on the runner. This used to only send a notification and never
             # actually moved the stop — the runner rode the full-size SL all
             # the way back down if price reversed. Now break-even is real.
-            # Skipped for tp1_full_close trades (too small to split) — there the
-            # TP order closes 100% of the position on the exchange, so there's
-            # no runner to protect; the normal close-detection path handles it.
-            if not trade.tp1_hit and current_price > 0 and trade.tp1 > 0 and not trade.tp1_full_close:
+            # Also applies to tp1_full_close trades: their single TP sits at the
+            # tp2 target, so crossing tp1 moves the whole position to break-even.
+            if not trade.tp1_hit and current_price > 0 and trade.tp1 > 0:
                 tp1_crossed = (trade.direction == "LONG"  and current_price >= trade.tp1) or \
                               (trade.direction == "SHORT" and current_price <= trade.tp1)
                 if tp1_crossed:
@@ -1052,7 +1102,7 @@ class TradeExecutor:
             # price seen so far, capped at trail_callback_pct behind the peak.
             # Never loosens — only fires once improvement clears the min step,
             # so this doesn't hammer the API on every 10s tick.
-            elif (trade.tp1_hit and not trade.tp1_full_close
+            elif (trade.tp1_hit
                   and current_price > 0 and trade.trail_callback_pct > 0):
                 if trade.direction == "LONG":
                     if current_price > trade.peak_price:
@@ -1080,28 +1130,157 @@ class TradeExecutor:
         except Exception as e:
             print(f"  [CHECK] {trade.symbol}: {e}")
 
+    def _live_size(self, trade: ActiveTrade) -> float:
+        """Current open size for this trade, from the unfiltered positions
+        endpoint (the symbol-filtered one has propagation lag — see
+        _check_position). Bitget v2 reports size as `total`; the old code read
+        ccxt's `contracts`, which Bitget never returns, so after TP1 filled the
+        new SL was always sent for the original full size."""
+        sig_sym = _bg_symbol(trade.symbol)
+        for p in self.client.get_positions():
+            if (p.get("symbol", "").upper() == sig_sym and
+                    p.get("holdSide", "").lower() == trade.hold_side):
+                return float(p.get("total", 0) or 0)
+        return 0.0
+
+    def _place_sl_with_retry(self, trade: ActiveTrade, size: float,
+                             price: float, attempts: int = 3) -> str:
+        last_err = None
+        for i in range(attempts):
+            try:
+                res = self.client.place_sl_order(
+                    trade.symbol, size, price, trade.hold_side,
+                    client_oid=_client_oid("sl_mv"))
+                oid = res.get("orderId", "") if res else ""
+                if oid:
+                    return oid
+                last_err = "no orderId returned"
+            except Exception as e:
+                last_err = e
+            time.sleep(0.5 * (i + 1))
+        raise Exception(f"SL placement failed after {attempts} attempts: {last_err}")
+
     def _move_sl(self, trade: ActiveTrade, new_sl_price: float, reason: str):
+        # Read the size BEFORE cancelling anything, so a failed read can't
+        # leave the position without a stop.
         try:
-            self.client.cancel_tpsl_orders(trade.symbol)
-            time.sleep(0.3)
-            remaining = self.client.get_position(trade.symbol)
-            rem_size  = float(remaining.get("contracts", trade.size_total) or
-                              trade.size_total) if remaining else trade.size_total
-            new_sl    = self.client.place_sl_order(
-                trade.symbol, rem_size, new_sl_price, trade.direction.lower(),
-                client_oid=_client_oid("sl_mv"))
-            trade.sl_order_id = new_sl.get("orderId", "") if new_sl else ""
-            trade.sl          = new_sl_price
-            print(f"  [EX] SL moved to {new_sl_price} ({reason})")
-            self.tg(f"🔒 <b>SL moved</b> — {trade.symbol}\n{reason}: SL → {_fp(new_sl_price)}")
+            rem_size = self._live_size(trade)
         except Exception as e:
-            print(f"  [EX] SL move failed: {e}")
+            print(f"  [EX] SL move skipped — position read failed: {e}")
+            return
+        if rem_size <= 0:
+            print(f"  [EX] SL move skipped — no open size for {trade.symbol}")
+            return
+
+        old_sl = trade.sl
+        self.client.cancel_tpsl_orders(trade.symbol)
+        time.sleep(0.3)
+        try:
+            trade.sl_order_id = self._place_sl_with_retry(trade, rem_size, new_sl_price)
+            trade.sl          = new_sl_price
+            print(f"  [EX] SL moved to {new_sl_price} size={rem_size} ({reason})")
+            self.tg(f"🔒 <b>SL moved</b> — {trade.symbol}\n{reason}: SL → {_fp(new_sl_price)}")
+            return
+        except Exception as e:
+            print(f"  [EX] SL move failed: {e} — restoring previous SL {old_sl}")
+
+        # The old stop is already cancelled: put it back, or flatten.
+        try:
+            trade.sl_order_id = self._place_sl_with_retry(trade, rem_size, old_sl)
+            self.tg(f"⚠️ <b>SL move failed — {trade.symbol}</b>\n"
+                    f"Kept previous SL {_fp(old_sl)}.")
+        except Exception as e2:
+            print(f"  [EX] Could not restore SL: {e2} — closing position")
+            self.client.close_position(trade.symbol, trade.hold_side)
+            self.tg(f"🚨 <b>{trade.symbol} closed at market</b>\n"
+                    f"Stop could not be re-placed after a trail update.\n{str(e2)[:200]}")
+
+    def fetch_close_result(self, symbol: str, direction: str,
+                           opened_at: float,
+                           closed_after: float = None) -> Optional[dict]:
+        """Realised result of the most recent closed position for symbol/side
+        opened at or after `opened_at` (unix seconds). Uses Bitget's position
+        history, which includes fees and funding. Returns None if unavailable."""
+        hold_side = "long" if direction == "LONG" else "short"
+        try:
+            rows = self.client.get_position_history(symbol, (opened_at - 120) * 1000)
+        except Exception as e:
+            print(f"  [EX] position history unavailable for {symbol}: {e}")
+            return None
+        rows = [r for r in rows
+                if str(r.get("holdSide", "")).lower() == hold_side
+                and float(r.get("ctime", 0) or 0) >= (opened_at - 120) * 1000
+                and (closed_after is None or
+                     float(r.get("utime", 0) or 0) >= (closed_after - 60) * 1000)]
+        if not rows:
+            return None
+        r = max(rows, key=lambda x: float(x.get("utime", 0) or 0))
+        try:
+            open_px  = float(r.get("openAvgPrice", 0) or 0)
+            close_px = float(r.get("closeAvgPrice", 0) or 0)
+            size     = float(r.get("openTotalPos", 0) or r.get("closeTotalPos", 0) or 0)
+            net      = float(r.get("netProfit", 0) or 0)
+            fees     = (float(r.get("openFee", 0) or 0) + float(r.get("closeFee", 0) or 0))
+        except (TypeError, ValueError):
+            return None
+        notional = open_px * size
+        return {
+            "entry":       open_px,
+            "exit":        close_px,
+            "net_pnl_usd": net,
+            "fees_usd":    fees,
+            "pnl_pct":     net / notional if notional > 0 else 0.0,
+            "source":      "bitget_history",
+        }
+
+    def _estimate_close_result(self, trade: ActiveTrade) -> dict:
+        """Fallback when position history is unavailable: mark price + estimated
+        taker fees on both sides."""
+        try:
+            px = self.client.get_price(trade.symbol)
+        except Exception:
+            px = 0.0
+        if px <= 0 or trade.entry_price <= 0:
+            return {"entry": trade.entry_price, "exit": px, "net_pnl_usd": 0.0,
+                    "fees_usd": 0.0, "pnl_pct": 0.0, "source": "unknown"}
+        gross = (px - trade.entry_price) / trade.entry_price
+        if trade.direction == "SHORT":
+            gross = -gross
+        net_pct = gross - 2 * TAKER_FEE
+        notional = trade.entry_price * trade.size_total
+        return {"entry": trade.entry_price, "exit": px,
+                "net_pnl_usd": net_pct * notional,
+                "fees_usd": -2 * TAKER_FEE * notional,
+                "pnl_pct": net_pct, "source": "estimate"}
 
     def _handle_close(self, trade: ActiveTrade):
         print(f"  [EX] Position closed: {trade.symbol}")
+        # Leftover reduce-only TP limits must not linger after the position is gone.
+        for oid in (trade.tp1_order_id, trade.tp2_order_id):
+            if oid:
+                self.client.cancel_order(trade.symbol, oid)
+
         equity_now = self.client.get_total_equity()
-        total_pnl  = equity_now - trade.entry_equity
+        # Recovered positions don't know their real open time (open_time is the
+        # restart time), so search a wider window but require the close to be
+        # after we started tracking.
+        opened_at = (trade.open_time if trade.session != "RECOVERED"
+                     else time.time() - 7 * 86400)
+        result = self.fetch_close_result(trade.symbol, trade.direction, opened_at,
+                                         closed_after=trade.open_time)
+        if result is None:
+            result = self._estimate_close_result(trade)
+        # Realised net P&L of THIS trade. The old equity delta also counted
+        # unrealised moves of every other open position.
+        total_pnl = result["net_pnl_usd"]
+        result["r_mult"] = total_pnl / trade.risk_usd if trade.risk_usd > 0 else 0.0
         self.tracker.record(total_pnl)
+
+        for cb in self.close_callbacks:
+            try:
+                cb(trade, result)
+            except Exception as e:
+                print(f"  [EX] close callback error: {e}")
 
         hold_hours = (time.time() - trade.open_time) / 3600
         risk_usd   = trade.risk_usd if trade.risk_usd > 0 else 1
@@ -1159,14 +1338,13 @@ class TradeExecutor:
         tp2_pct      = abs(t.tp2 - t.entry_price) / t.entry_price * 100
         rr           = tp2_pct / sl_pct if sl_pct > 0 else 0
         if t.tp1_full_close:
-            tp_line    = (f"💰 <b>TP</b>   {_fp(t.tp1)}  (+{abs(t.tp1-t.entry_price)/t.entry_price*100:.1f}%) "
-                          f"— closes 100% (position too small to split)\n")
-            trail_line = ""
+            tp_line    = (f"💰 <b>BE</b>   {_fp(t.tp1)}  (+{abs(t.tp1-t.entry_price)/t.entry_price*100:.1f}%) "
+                          f"— SL to break-even (position too small to split; TP2 closes 100%)\n")
         else:
             tp_line    = (f"💰 <b>TP1</b>  {_fp(t.tp1)}  (+{abs(t.tp1-t.entry_price)/t.entry_price*100:.1f}%) "
                           f"— closes 50% fixed\n")
-            trail_line = (f"🏃 <b>Trail</b> {t.trail_callback_pct}% software callback on runner (50%) — "
-                          f"activates after TP1\n")
+        trail_line = (f"🏃 <b>Trail</b> {t.trail_callback_pct}% (1R) software trail — "
+                      f"arms at +1R\n")
         return (
             f"{_BOT_NAME} · {self.label} <b>TRADE OPENED — {t.symbol}</b>\n"
             f"{t.confidence} · Score {t.score:.1f} · {t.session}\n\n"
