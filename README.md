@@ -13,7 +13,7 @@ through `trade_executor.py`, reports to Telegram (one chat per account).
 
 ### Why (backtests in `research/`)
 
-Bitget data Dec 2023 – Dec 2026, the 20 coins below, taker fees + slippage,
+Bitget data Dec 2023 – Dec 2026, the bot's 20 coins (`COINS` in orderflow_scanner.py), taker fees + slippage,
 funding where Bitget provides it, stop assumed first when a bar hits both:
 
 | | Trades | Avg / trade | Profit factor | Notes |
