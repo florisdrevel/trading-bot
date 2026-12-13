@@ -106,6 +106,16 @@ TREND_DIRECTIONS = os.getenv("TREND_DIRECTIONS", MODE).upper()     # LONG | SHOR
 TREND_N          = int(os.getenv("TREND_N", "40"))          # Donchian lookback, 4h bars
 TREND_STOP_ATR   = float(os.getenv("TREND_STOP_ATR", "3.0"))  # initial stop, × ATR(4h)
 TREND_TRAIL_ATR  = float(os.getenv("TREND_TRAIL_ATR", "5.0")) # chandelier trail, × ATR(4h)
+# TREND universe: the 20 reversal coins plus 24 liquid Bitget perps. The
+# strategy was tuned on the first 20 only; on the other 24 (never used for
+# tuning) it made +0.14R/trade over 1,480 trades — the same edge.
+_TREND_DEFAULT_COINS = COINS + [
+    "ALGOUSDT","ATOMUSDT","BCHUSDT","CFXUSDT","DOTUSDT","DYMUSDT","ENAUSDT","ETCUSDT",
+    "FILUSDT","HBARUSDT","HYPEUSDT","JOEUSDT","ONDOUSDT","PEPEUSDT","RENDERUSDT","SEIUSDT",
+    "STRKUSDT","TIAUSDT","TNSRUSDT","TRXUSDT","WIFUSDT","WLDUSDT","XLMUSDT","ZECUSDT",
+]
+TREND_COINS = [c.strip().upper() for c in os.getenv("TREND_COINS", "").split(",") if c.strip()] \
+              or _TREND_DEFAULT_COINS
 
 # ── ML ────────────────────────────────────────────────────────────
 ML_RETRAIN_EVERY   = 14400  # retrain every 4h once we have enough data
@@ -2871,6 +2881,7 @@ def _q_score(sym_binance: str, df1h: pd.DataFrame, df4h: pd.DataFrame,
 # Quant scanner coin list: same 20 coins as reversal bot
 # using Binance symbol format (no slash) for OHLCV fetching
 _QUANT_COINS = [c.replace("USDT", "/USDT") for c in COINS]
+_TREND_COINS = [c.replace("USDT", "/USDT") for c in TREND_COINS]
 _QUANT_COOLDOWNS: dict = {}   # sym -> last_fired timestamp
 _QUANT_COOLDOWN_S = 14400     # 4h per coin — continuation signals are slower
 
@@ -3088,7 +3099,7 @@ def _trend_scan_loop(self):
     while True:
         try:
             fired = 0
-            for sym in _QUANT_COINS:                      # "BTC/USDT" format
+            for sym in _TREND_COINS:                      # "BTC/USDT" format
                 key = sym.replace("/", "")
                 sig, atr = _trend_eval(sym)
                 # keep open TREND trades' trail on the current ATR

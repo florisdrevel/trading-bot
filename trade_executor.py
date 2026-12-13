@@ -112,7 +112,8 @@ MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "8"))   # whole account
 # TREND strategy (4h breakout, chandelier trail — see orderflow_scanner.py).
 # Backtest 2024-2026, 20 coins, 8 positions: 0.75% risk → ~23%/yr, max DD ~26%;
 # 1.0% → ~28%/yr, max DD ~33%. Raise TREND_RISK_PCT only with eyes open.
-TREND_RISK_PCT         = float(os.getenv("TREND_RISK_PCT", "0.0075"))
+TREND_RISK_PCT         = float(os.getenv("TREND_RISK_PCT", "0.005"))
+TREND_MAX_POSITIONS    = int(os.getenv("TREND_MAX_POSITIONS", "12"))  # whole account, TREND entries
 TREND_LEVERAGE         = int(os.getenv("TREND_LEVERAGE", "5"))
 TREND_MAX_NOTIONAL_PCT = float(os.getenv("TREND_MAX_NOTIONAL_PCT", "0.6"))  # per trade, of equity
 TREND_MAX_HOLD_H       = float(os.getenv("TREND_MAX_HOLD_H", "720"))       # 30 days
@@ -716,8 +717,11 @@ class TradeExecutor:
             actual_positions = self.client.get_positions()
             actual_count     = len(actual_positions)
 
-            # Block 1: max position count
-            if actual_count >= MAX_OPEN_POSITIONS:
+            # Block 1: max position count (TREND has its own, larger cap: many
+            # small positions diversify better than a few large ones)
+            cap = (TREND_MAX_POSITIONS if getattr(sig, "regime", "") == "TREND"
+                   else MAX_OPEN_POSITIONS)
+            if actual_count >= cap:
                 print(f"  [EX] Skipping {sig.symbol} — Bitget shows {actual_count} positions open")
                 return False
 
@@ -746,8 +750,8 @@ class TradeExecutor:
             return False  # fail closed
 
         with self._lock:
-            if len(self.active_trades) >= MAX_OPEN_POSITIONS:
-                print(f"  [EX] Skipping {sig.symbol} — max {MAX_OPEN_POSITIONS} positions")
+            if len(self.active_trades) >= cap:
+                print(f"  [EX] Skipping {sig.symbol} — max {cap} positions")
                 return False
             if any(t.symbol == sig.symbol for t in self.active_trades.values()):
                 print(f"  [EX] Skipping {sig.symbol} — already have position (local cache)")

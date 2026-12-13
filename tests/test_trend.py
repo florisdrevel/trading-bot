@@ -22,7 +22,7 @@ t = ex.active_trades.get("SOL/USDT")
 mk = [c for c in fc.calls if c[0] == "market"][0]
 expected_qty = round(1000 * te.TREND_RISK_PCT / 0.06 / 100, 2)
 check("trend trade opened", ok and t is not None and t.regime == "TREND")
-check("qty = 0.75% risk / 6% stop", mk[2] == expected_qty, (mk[2], expected_qty))
+check("qty = TREND_RISK_PCT risk / 6% stop", mk[2] == expected_qty, (mk[2], expected_qty))
 check("SL = fill − 3×ATR", [c for c in fc.calls if c[0] == "sl"][0][2] == 94.0)
 check("no TP limit orders", not [c for c in fc.calls if c[0] == "limit"])
 check("state persisted", os.path.exists(ex._state_path("SOL/USDT", "LONG")))
