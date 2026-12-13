@@ -27,3 +27,8 @@ Thumbs.db
 
 # Backtest data files
 active_trades.json
+
+# research data / outputs
+research/data/
+research/*.pkl
+research/*.csv

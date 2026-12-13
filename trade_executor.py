@@ -40,6 +40,8 @@ class Signal:
     regime:    str      = "TRENDING"
     reasons:   list     = None
     signal_id: int      = 0     # scanner DB row id (set after execution)
+    stop_mult: float    = 0.0   # TREND: initial stop = stop_mult × ATR from the fill
+    trail_mult: float   = 0.0   # TREND: chandelier trail = trail_mult × ATR behind the peak
 
     def __post_init__(self):
         if self.reasons is None:
@@ -105,7 +107,27 @@ MARGIN_MODE        = "crossed"
 
 # Risk config
 RISK_PCT           = 0.01             # 1% account per trade
-MAX_OPEN_POSITIONS = 5                # 5 positions max
+MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "8"))   # whole account
+
+# TREND strategy (4h breakout, chandelier trail — see orderflow_scanner.py).
+# Backtest 2024-2026, 20 coins, 8 positions: 0.75% risk → ~23%/yr, max DD ~26%;
+# 1.0% → ~28%/yr, max DD ~33%. Raise TREND_RISK_PCT only with eyes open.
+TREND_RISK_PCT         = float(os.getenv("TREND_RISK_PCT", "0.0075"))
+TREND_LEVERAGE         = int(os.getenv("TREND_LEVERAGE", "5"))
+TREND_MAX_NOTIONAL_PCT = float(os.getenv("TREND_MAX_NOTIONAL_PCT", "0.6"))  # per trade, of equity
+TREND_MAX_HOLD_H       = float(os.getenv("TREND_MAX_HOLD_H", "720"))       # 30 days
+TREND_TRAIL_STEP_PCT   = 0.003   # min SL improvement before re-placing (trail is wide)
+
+_DATA_DIR = os.getenv("DATA_DIR", "/app/data" if os.path.isdir("/app/data") else "/tmp")
+
+def _managed_directions() -> set:
+    """Directions this process manages: its BOT_MODE plus the TREND directions
+    it trades (TREND_DIRECTIONS=LONG|SHORT|BOTH, default = BOT_MODE)."""
+    mode = os.getenv("BOT_MODE", "LONG").upper()
+    td   = os.getenv("TREND_DIRECTIONS", mode).upper()
+    dirs = {mode}
+    dirs |= {"LONG", "SHORT"} if td == "BOTH" else {td}
+    return dirs
 DAILY_LOSS_LIMIT   = 0.05             # 5% daily loss → halt
 MAX_LEVERAGE       = 10   # hard cap — reversal strategy, not momentum
 
@@ -486,6 +508,9 @@ class ActiveTrade:
     tp1_full_close:  bool  = False  # True when position was too small to split —
                                      # a single TP order at tp2 closes 100%
     signal_id:       int   = 0      # scanner DB row id, for outcome labelling
+    regime:          str   = ""     # "TREND" for the breakout strategy
+    trend_atr:       float = 0.0    # TREND: current 4h ATR (refreshed by the scanner)
+    trend_mult:      float = 0.0    # TREND: chandelier multiple
 
     @property
     def hold_side(self) -> str:
@@ -563,6 +588,34 @@ class TradeExecutor:
     def tg(self, msg: str, silent: bool = False):
         _send_telegram(self.telegram_token, self.telegram_chat_id, self.label, msg, silent)
 
+    # ── per-trade state that must survive restarts (regime, trail, DB link) ──
+    def _state_path(self, symbol: str, direction: str) -> str:
+        safe = "".join(ch if ch.isalnum() else "_" for ch in self.label)
+        return os.path.join(_DATA_DIR, f"trade_{safe}_{_bg_symbol(symbol)}_{direction}.json")
+
+    def _persist(self, t: "ActiveTrade"):
+        try:
+            with open(self._state_path(t.symbol, t.direction), "w") as f:
+                json.dump({"regime": t.regime, "trend_atr": t.trend_atr,
+                           "trend_mult": t.trend_mult, "signal_id": t.signal_id,
+                           "peak_price": t.peak_price, "sl": t.sl,
+                           "risk_usd": t.risk_usd, "open_time": t.open_time}, f)
+        except Exception as e:
+            print(f"  [EX] persist error: {e}")
+
+    def _load_state(self, symbol: str, direction: str) -> dict:
+        try:
+            with open(self._state_path(symbol, direction)) as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def _drop_state(self, t: "ActiveTrade"):
+        try:
+            os.remove(self._state_path(t.symbol, t.direction))
+        except Exception:
+            pass
+
     def _sync_from_bitget(self):
         """On startup, rebuild active_trades from actual Bitget open positions.
         Only recovers positions that match this bot's direction (LONG or SHORT).
@@ -584,7 +637,7 @@ class TradeExecutor:
 
                 # Only recover positions that belong to THIS bot's direction.
                 # The other bot manages its own positions independently.
-                if direction != _BOT_MODE:
+                if direction not in _managed_directions():
                     print(f"  [SYNC] Skipping {sym_norm} {direction} "
                           f"— belongs to {direction} bot, not {_BOT_MODE} bot")
                     continue
@@ -624,14 +677,27 @@ class TradeExecutor:
                     if rec_sl > 0 and entry > 0:
                         rec_trail = round(max(TRAIL_MIN_PCT, min(TRAIL_MAX_PCT,
                                           abs(entry - rec_sl) / entry * 100)), 2)
+                    st = self._load_state(sym_norm, direction)
+                    is_trend = st.get("regime") == "TREND"
                     trade = ActiveTrade(
                         symbol=sym_norm, direction=direction, entry_price=entry,
-                        size_total=size, sl=rec_sl, tp1=rec_tp1, tp2=rec_tp2, tp3=0.0,
-                        leverage=int(p.get("leverage", 10)), risk_usd=0.0,
+                        size_total=size, sl=rec_sl or st.get("sl", 0.0),
+                        tp1=0.0 if is_trend else rec_tp1,
+                        tp2=0.0 if is_trend else rec_tp2, tp3=0.0,
+                        leverage=int(p.get("leverage", 10)),
+                        risk_usd=st.get("risk_usd", 0.0),
                         score=0.0, session="RECOVERED", confidence="recovered",
                         entry_equity=self.client.get_total_equity(),
-                        trail_callback_pct=rec_trail,
+                        trail_callback_pct=0.0 if is_trend else rec_trail,
+                        signal_id=int(st.get("signal_id", 0) or 0),
+                        regime=st.get("regime", ""),
+                        trend_atr=float(st.get("trend_atr", 0.0) or 0.0),
+                        trend_mult=float(st.get("trend_mult", 0.0) or 0.0),
+                        peak_price=float(st.get("peak_price", 0.0) or 0.0),
                     )
+                    if st.get("open_time"):
+                        trade.open_time = float(st["open_time"])
+                        trade.session   = "RESTORED"
                     self.active_trades[sym_norm] = trade
                     self.open_symbols.add(sym_norm)
                     print(f"  [SYNC] Recovered: {sym_norm} {direction} size={size}")
@@ -669,7 +735,7 @@ class TradeExecutor:
             open_sides = {p.get("holdSide", "").lower() for p in actual_positions}
             sig_side   = "long" if sig.direction == "LONG" else "short"
             opposite   = "short" if sig_side == "long" else "long"
-            if opposite in open_sides:
+            if opposite in open_sides and getattr(sig, "regime", "") != "TREND":
                 print(f"  [EX] Skipping {sig.symbol} {sig.direction} — "
                       f"account already has {opposite.upper()} position(s). "
                       f"No simultaneous LONG+SHORT allowed.")
@@ -720,6 +786,8 @@ class TradeExecutor:
 
             score  = getattr(sig, "score", 5.5)
             regime = getattr(sig, "regime", "REVERSAL")
+            if regime == "TREND":
+                return self._open_trend_trade(sig, balance, avail)
 
             # ── Score-based position sizing ───────────────────────
             # Base risk is 1% of account. Score scales it up or down.
@@ -964,6 +1032,114 @@ class TradeExecutor:
             self.tg(f"⚠️ <b>Trade execution error</b>\n{symbol} {direction}\n{str(e)[:200]}")
             return False
 
+    def _open_trend_trade(self, sig, balance: float, avail: float) -> bool:
+        """
+        TREND entry: market order, stop at stop_mult × ATR(4h) from the fill,
+        no take-profit — the position is managed only by the chandelier trail
+        in _trend_trail(). Risk = TREND_RISK_PCT of equity.
+        """
+        symbol, direction = sig.symbol, sig.direction
+        s        = 1 if direction == "LONG" else -1
+        atr      = float(sig.atr)
+        stop_d   = sig.stop_mult * atr
+        if atr <= 0 or stop_d <= 0 or sig.entry <= 0:
+            return False
+        sl_dist  = stop_d / sig.entry
+        risk_usd = balance * TREND_RISK_PCT
+        leverage = max(1, min(TREND_LEVERAGE, MAX_LEVERAGE))
+        notional = min(risk_usd / sl_dist, balance * TREND_MAX_NOTIONAL_PCT,
+                       avail * 0.9 * leverage)
+        if notional < 5.5:
+            print(f"  [EX] {symbol} TREND skipped — notional ${notional:.2f} too small")
+            return False
+
+        funding_rate = self.client.get_funding_rate(symbol)
+        if abs(funding_rate) * 3 > 0.005:
+            print(f"  [EX] {symbol} TREND skipped — funding {funding_rate*100:.3f}% too high")
+            return False
+
+        sym_info  = self.client.get_symbol_info(symbol)
+        vol_place = int(sym_info.get("volumePlace", 0))
+        min_size  = float(sym_info.get("minTradeNum", 0.001))
+        qty       = round(notional / sig.entry, vol_place)
+        if qty < min_size:
+            print(f"  [EX] {symbol} TREND skipped — qty {qty} < min {min_size}")
+            return False
+
+        hold_side = "long" if direction == "LONG" else "short"
+        self.client.set_margin_mode(symbol)
+        for _ in range(2):
+            self.client.set_leverage(symbol, leverage, hold_side)
+            time.sleep(0.3)
+
+        order    = self.client.place_market_order(
+            symbol, "buy" if direction == "LONG" else "sell", qty,
+            client_oid=_client_oid("trend"))
+        order_id = order.get("orderId", "") if order else ""
+        time.sleep(1.0)
+        fill = self._get_fill_price(symbol, order_id) or sig.entry
+        sl   = fill - s * stop_d
+
+        sl_order_id = ""
+        for attempt in range(3):
+            try:
+                r = self.client.place_sl_order(symbol, qty, sl, hold_side,
+                                               client_oid=_client_oid("sl"))
+                sl_order_id = r.get("orderId", "") if r else ""
+                if sl_order_id:
+                    break
+            except Exception as e:
+                print(f"  [EX] TREND SL attempt {attempt+1} failed: {e}")
+                time.sleep(0.5)
+        if not sl_order_id:
+            self.client.close_position(symbol, hold_side)
+            self.tg(f"🚨 <b>TRADE CLOSED — SL could not be placed</b>\n{symbol} closed to protect capital.")
+            return False
+
+        trade = ActiveTrade(
+            symbol=symbol, direction=direction, entry_price=fill, size_total=qty,
+            sl=sl, tp1=0.0, tp2=0.0, tp3=0.0, leverage=leverage,
+            risk_usd=qty * stop_d, score=sig.score, session="", confidence="trend",
+            sl_order_id=sl_order_id, entry_equity=balance,
+            trail_callback_pct=0.0, peak_price=fill,
+            signal_id=getattr(sig, "signal_id", 0),
+            regime="TREND", trend_atr=atr, trend_mult=sig.trail_mult,
+        )
+        with self._lock:
+            self.active_trades[symbol] = trade
+            self.open_symbols.add(symbol)
+        self._persist(trade)
+        self.tg(
+            f"{_BOT_NAME} · {self.label} 📈 <b>TREND {direction} — {symbol}</b>\n\n"
+            f"<b>Entry</b>     {_fp(fill)} · {leverage}x\n"
+            f"<b>Notional</b>  ~${qty * fill:.2f}\n"
+            f"<b>Risk</b>      ${qty * stop_d:.2f} ({qty * stop_d / balance * 100:.2f}%)\n"
+            f"🛑 <b>SL</b>   {_fp(sl)}  ({sl_dist*100:.2f}%)\n"
+            f"🏃 Trail {sig.trail_mult:g}× ATR behind the best price · no fixed TP\n"
+            f"<i>{'; '.join(sig.reasons[:3])}</i>\n"
+            f"<b>Wallet:</b> ${balance:.2f}  |  <i>{_now()}</i>")
+        print(f"  [EX] TREND opened ✅ {symbol} {direction} qty={qty} fill={fill} sl={sl}")
+        return True
+
+    def _trend_trail(self, trade: ActiveTrade, price: float):
+        """Chandelier exit: SL trails trend_mult × ATR behind the best price."""
+        if trade.trend_atr <= 0 or trade.trend_mult <= 0:
+            return
+        if trade.peak_price <= 0:
+            trade.peak_price = trade.entry_price
+        if trade.direction == "LONG":
+            trade.peak_price = max(trade.peak_price, price)
+            cand = trade.peak_price - trade.trend_mult * trade.trend_atr
+            if cand > trade.sl * (1 + TREND_TRAIL_STEP_PCT):
+                self._move_sl(trade, cand, f"Trend trail: peak {_fp(trade.peak_price)}")
+                self._persist(trade)
+        else:
+            trade.peak_price = min(trade.peak_price, price)
+            cand = trade.peak_price + trade.trend_mult * trade.trend_atr
+            if cand < trade.sl * (1 - TREND_TRAIL_STEP_PCT):
+                self._move_sl(trade, cand, f"Trend trail: peak {_fp(trade.peak_price)}")
+                self._persist(trade)
+
     def _monitor_loop(self):
         while self._running:
             try:
@@ -1020,6 +1196,13 @@ class TradeExecutor:
             if current_price <= 0:
                 current_price = float(pos.get("markPrice") or
                                       pos.get("info", {}).get("markPrice") or 0)
+
+            if trade.regime == "TREND":
+                if current_price > 0:
+                    self._trend_trail(trade, current_price)
+                if (time.time() - trade.open_time) / 3600 >= TREND_MAX_HOLD_H:
+                    self._handle_timeout(trade)
+                return
 
             # ── Pre-TP1 software trailing stop ──
             # Old behaviour: a one-shot trigger that waited for the trade to peak
@@ -1276,6 +1459,7 @@ class TradeExecutor:
         result["r_mult"] = total_pnl / trade.risk_usd if trade.risk_usd > 0 else 0.0
         self.tracker.record(total_pnl)
 
+        self._drop_state(trade)
         for cb in self.close_callbacks:
             try:
                 cb(trade, result)
@@ -1301,11 +1485,11 @@ class TradeExecutor:
             self.open_symbols.discard(trade.symbol)
 
     def _handle_timeout(self, trade: ActiveTrade):
-        print(f"  [EX] 48h timeout on {trade.symbol}")
+        print(f"  [EX] max-hold timeout on {trade.symbol}")
         self.client.cancel_tpsl_orders(trade.symbol)
         time.sleep(0.5)
         self.client.close_position(trade.symbol, trade.hold_side)
-        self.tg(f"⏰ <b>48h TIMEOUT</b> — {trade.symbol}\nPosition closed at market.")
+        self.tg(f"⏰ <b>MAX HOLD TIMEOUT</b> — {trade.symbol}\nPosition closed at market.")
         time.sleep(2)
         self._handle_close(trade)
 

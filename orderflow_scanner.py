@@ -91,6 +91,22 @@ CASCADE_COOLDOWN_S = 1800   # 30min cooldown for cascade fast-path entries
 # but no trades are executed from it.
 CASCADE_ENABLED    = os.getenv("CASCADE_ENABLED", "true").lower() == "true"
 
+# ── Strategy switches (v4) ───────────────────────────────────────
+# Backtests on Bitget data (Dec 2023 – Dec 2026, 20 coins, fees + slippage):
+#   REVERSAL (replicable gates):  −0.13R/trade, ~zero edge before costs
+#   QUANT thread:                 −0.02 to −0.09R/trade, every year
+#   TREND 4h breakout + trail:    +0.15R/trade, positive every year, both sides
+# So TREND trades live by default, REVERSAL/CASCADE run as paper (logged and
+# scored, no orders) until their live order-flow gates prove an edge in the
+# daily per-strategy stats, and QUANT is off.
+REVERSAL_MODE    = os.getenv("REVERSAL_MODE", "paper").lower()    # off | paper | live
+QUANT_ENABLED    = os.getenv("QUANT_ENABLED", "false").lower() == "true"
+TREND_ENABLED    = os.getenv("TREND_ENABLED", "true").lower() == "true"
+TREND_DIRECTIONS = os.getenv("TREND_DIRECTIONS", MODE).upper()     # LONG | SHORT | BOTH
+TREND_N          = int(os.getenv("TREND_N", "40"))          # Donchian lookback, 4h bars
+TREND_STOP_ATR   = float(os.getenv("TREND_STOP_ATR", "3.0"))  # initial stop, × ATR(4h)
+TREND_TRAIL_ATR  = float(os.getenv("TREND_TRAIL_ATR", "5.0")) # chandelier trail, × ATR(4h)
+
 # ── ML ────────────────────────────────────────────────────────────
 ML_RETRAIN_EVERY   = 14400  # retrain every 4h once we have enough data
 ML_MIN_SAMPLES     = 100
@@ -1885,6 +1901,13 @@ class Scanner:
 
     def _fire(self, sig: dict):
         self.cooldowns[sig["symbol"]] = time.time()
+        if REVERSAL_MODE != "live":
+            # Paper: log + score the signal, place no orders.
+            self._record_signal(sig.get("_db_row"),
+                                sig["symbol"].replace("USDT", "/USDT"), [], paper=True)
+            print(f"  📝 PAPER {sig['direction']} {sig['symbol']} score={sig['score']} "
+                  f"sl={sig['sl_pct']*100:.2f}% tp={sig['tp_pct']*100:.2f}%")
+            return
         self._write_active(sig["symbol"], sig["direction"])
 
         sweep = " 🎯 SWEEP" if sig.get("swept") else ""
@@ -1942,7 +1965,8 @@ class Scanner:
                 print(f"  Executor [{executor.label}] err: {e}")
         self._record_signal(sig.get("_db_row"), ex_symbol, opened)
 
-    def _record_signal(self, db_row: dict, ex_symbol: str, opened: list):
+    def _record_signal(self, db_row: dict, ex_symbol: str, opened: list,
+                       paper: bool = False):
         """
         Write a signal row only if it became a real trade (or, with no
         executors configured, as a paper signal). Rejected signals — max
@@ -1952,7 +1976,7 @@ class Scanner:
         """
         if db_row is None:
             return
-        if self.executors and not opened:
+        if self.executors and not opened and not paper:
             print(f"  [DB] {ex_symbol} not executed on any account — not logged")
             return
         row = dict(db_row)
@@ -2157,16 +2181,19 @@ class Scanner:
                 "FROM signals WHERE outcome IS NOT NULL").fetchone()
             # Realised, fee-inclusive results per strategy (executed trades only)
             per_src = conn.execute(
-                "SELECT source, COUNT(*), SUM(outcome='WIN'), AVG(r_mult), "
-                "SUM(net_pnl_usd) FROM signals "
-                "WHERE executed=1 AND outcome IN ('WIN','LOSS') "
-                "GROUP BY source ORDER BY source").fetchall()
+                "SELECT source, executed, COUNT(*), SUM(outcome='WIN'), AVG(r_mult), "
+                "SUM(net_pnl_usd), AVG(CASE WHEN sl>0 AND entry>0 "
+                "THEN pnl_pct / (ABS(entry-sl)/entry) END) FROM signals "
+                "WHERE outcome IN ('WIN','LOSS') AND source IS NOT NULL "
+                "GROUP BY source, executed ORDER BY source").fetchall()
             conn.close()
             strat_lines = "".join(
-                f"\n{src or '?'}: {cnt} trades | "
-                f"{(wins or 0) / cnt * 100:.0f}% win | "
-                f"avg {(avg_r or 0):+.2f}R | ${(net or 0):+.2f}"
-                for src, cnt, wins, avg_r, net in per_src if cnt)
+                (f"\n{src}: {cnt} trades | {(wins or 0) / cnt * 100:.0f}% win | "
+                 f"avg {(avg_r or 0):+.2f}R | ${(net or 0):+.2f}")
+                if ex_ == 1 else
+                (f"\n{src} (paper): {cnt} | {(wins or 0) / cnt * 100:.0f}% win | "
+                 f"avg {(paper_r or 0):+.2f}R")
+                for src, ex_, cnt, wins, avg_r, net, paper_r in per_src if cnt)
             if strat_lines:
                 strat_lines = "\n\n<b>Realised by strategy</b>" + strat_lines
 
@@ -2232,7 +2259,10 @@ class Scanner:
 
         threading.Thread(target=self._track_outcomes, daemon=True).start()
         threading.Thread(target=_scan_liquidations_loop, daemon=True).start()
-        threading.Thread(target=self._quant_scan_loop, daemon=True).start()
+        if QUANT_ENABLED:
+            threading.Thread(target=self._quant_scan_loop, daemon=True).start()
+        if TREND_ENABLED:
+            threading.Thread(target=self._trend_scan_loop, daemon=True).start()
 
         htf  = get_htf_bias()
         ml_n = count_completed()
@@ -2240,9 +2270,10 @@ class Scanner:
             ml_status = f"✅ Active ({ml_n} trades)"
         else:
             ml_status = f"⏳ Warming ({ml_n}/{ML_MIN_SAMPLES})"
-        gate_chain = ("OB → HTF → CoinRSI → LT → Funding → Vol → Wick → "
-                      + ("ML ✅" if ml_n >= ML_MIN_SAMPLES else "ML ⏳"))
-        cascade_status = "✅ ON" if CASCADE_ENABLED else "⛔ OFF"
+        gate_chain = (f"Trend: {'✅ ' + TREND_DIRECTIONS if TREND_ENABLED else '⛔ OFF'} | "
+                      f"Reversal: {REVERSAL_MODE.upper()} | "
+                      f"Quant: {'ON' if QUANT_ENABLED else 'OFF'}")
+        cascade_status = ("✅ ON" if CASCADE_ENABLED else "⛔ OFF") + f" ({REVERSAL_MODE})"
 
         # Wallet balance is account-specific — one "Live" message per account
         # to its own paired Telegram chat.
@@ -2258,7 +2289,7 @@ class Scanner:
                 f"HTF: {htf['bias']} | RSI: {htf['rsi']:.0f} | "
                 f"Ext: {htf['dist_pct']*100:+.2f}%\n"
                 f"ML: {ml_status} | Cascade: {cascade_status}\n"
-                f"Gates: {gate_chain}")
+                f"Strategies: {gate_chain}")
 
         while True:
             try:
@@ -2285,7 +2316,7 @@ class Scanner:
                 # Both paths share cooldown — a cascade entry blocks normal entry
                 # on the same symbol for the cascade cooldown period.
                 found = 0
-                for sym in COINS:
+                for sym in (COINS if REVERSAL_MODE != "off" else []):
                     # ── Cascade fast-path (checked first — highest priority) ──
                     if CASCADE_ENABLED and not self._cool(sym):
                         cascade_sig = self.check_cascade(sym)
@@ -2979,9 +3010,141 @@ def _quant_scan_loop(self):
             time.sleep(60)
 
 
+# ══════════════════════════════════════════════════════════════════════
+#  TREND SCANNER — 4h Donchian breakout with chandelier trail
+#
+#  Entry (on a CLOSED 4h bar): close breaks the highest high (LONG) / lowest
+#  low (SHORT) of the previous TREND_N bars, and the coin's own 4h trend
+#  agrees (EMA50 above/below EMA200). Market entry right after the bar closes.
+#  Exit: initial stop TREND_STOP_ATR × ATR(4h); then the stop trails
+#  TREND_TRAIL_ATR × ATR behind the best price (ATR refreshed every scan).
+#  No profit target; max hold TREND_MAX_HOLD_H (executor).
+#
+#  Backtest (Bitget, Dec 2023 – Dec 2026, 20 coins, taker fees + slippage,
+#  funding where available, stop-first on ambiguous bars):
+#    1,305 trades, 38% win, +0.15R avg, PF 1.32, positive in 2024/25/26 and
+#    on both longs and shorts. Neighbouring parameters (N 30–50, trail 5–7 ATR)
+#    give similar results. Random entries with the same exits: ~0.00R.
+# ══════════════════════════════════════════════════════════════════════
+_TREND_FIRED: dict = {}     # symbol -> open-time (ms) of the 4h bar it fired on
+_TREND_TF_MS = 4 * 3600 * 1000
+
+
+def _trend_eval(sym: str):
+    """Returns dict(direction, price, atr, reason) for a fresh breakout on the
+    last closed 4h bar, or None. Also returns the current ATR for trailing."""
+    try:
+        with _qex_lock:
+            raw = _qex.fetch_ohlcv(sym + ":USDT", "4h", limit=1000)
+    except Exception as e:
+        print(f" [TREND] fetch {sym}: {e}")
+        return None, None
+    if not raw or len(raw) < 300:
+        return None, None
+    now_ms = time.time() * 1000
+    if raw[-1][0] + _TREND_TF_MS > now_ms:          # drop the forming bar
+        live_price = float(raw[-1][4])
+        raw = raw[:-1]
+    else:
+        live_price = float(raw[-1][4])
+    df = pd.DataFrame(raw, columns=["ts", "o", "h", "l", "c", "v"]).astype(float)
+    c, h, l = df.c, df.h, df.l
+    pc  = c.shift(1)
+    tr  = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
+    atr = float(tr.ewm(com=13, adjust=False).mean().iloc[-1])
+    e50 = float(c.ewm(span=50, adjust=False).mean().iloc[-1])
+    e200 = float(c.ewm(span=200, adjust=False).mean().iloc[-1])
+    hi_n = float(h.iloc[-TREND_N - 1:-1].max())
+    lo_n = float(l.iloc[-TREND_N - 1:-1].min())
+    last_close = float(c.iloc[-1])
+    bar_ts     = int(df.ts.iloc[-1])
+    bar_age_ms = now_ms - (bar_ts + _TREND_TF_MS)
+
+    sig = None
+    if last_close > hi_n and e50 > e200:
+        sig = {"direction": "LONG", "reason": f"4h close {last_close:.6g} > {TREND_N}-bar high {hi_n:.6g}"}
+    elif last_close < lo_n and e50 < e200:
+        sig = {"direction": "SHORT", "reason": f"4h close {last_close:.6g} < {TREND_N}-bar low {lo_n:.6g}"}
+    if sig:
+        # Only act on a breakout that just closed (not one found after a restart
+        # hours later), and only once per bar.
+        if bar_age_ms > 60 * 60 * 1000 or _TREND_FIRED.get(sym) == bar_ts:
+            sig = None
+        else:
+            sig.update({"price": live_price, "atr": atr, "bar_ts": bar_ts,
+                        "trend": f"EMA50 {'>' if e50 > e200 else '<'} EMA200 (4h)"})
+    return sig, atr
+
+
+def _trend_scan_loop(self):
+    """Background thread: scans all coins every 5 minutes for 4h breakouts,
+    and refreshes the ATR used by open TREND positions' trailing stops."""
+    if not _QUANT_DEPS or not _qex_available:
+        print(" [TREND] Dependencies missing — trend scanner disabled")
+        return
+    dirs = {"LONG", "SHORT"} if TREND_DIRECTIONS == "BOTH" else {TREND_DIRECTIONS}
+    print(f" [TREND] scanner started — directions {sorted(dirs)} | N={TREND_N} "
+          f"stop={TREND_STOP_ATR}×ATR trail={TREND_TRAIL_ATR}×ATR")
+    while True:
+        try:
+            fired = 0
+            for sym in _QUANT_COINS:                      # "BTC/USDT" format
+                key = sym.replace("/", "")
+                sig, atr = _trend_eval(sym)
+                # keep open TREND trades' trail on the current ATR
+                if atr:
+                    for ex in self.executors:
+                        t = ex.active_trades.get(sym)
+                        if t and getattr(t, "regime", "") == "TREND":
+                            t.trend_atr = atr
+                if sig and sig["direction"] in dirs:
+                    _TREND_FIRED[sym] = sig["bar_ts"]
+                    _fire_trend(self, key, sym, sig)
+                    fired += 1
+                time.sleep(0.5)
+            if fired:
+                print(f" [TREND] scan complete — {fired} breakout(s)")
+        except Exception as e:
+            print(f" [TREND] loop error: {e}")
+        time.sleep(300)
+
+
+def _fire_trend(self, key: str, ex_symbol: str, sig: dict):
+    d, price, atr = sig["direction"], sig["price"], sig["atr"]
+    s = 1 if d == "LONG" else -1
+    sl = price - s * TREND_STOP_ATR * atr
+    print(f"  📈 TREND {d} {key} @ {price:.6g} atr={atr:.6g} | {sig['reason']}")
+    opened = []
+    for ex in self.executors:
+        try:
+            ok = ex.on_signal(Signal(
+                symbol=ex_symbol, direction=d, entry=price, sl=sl,
+                tp1=0.0, tp2=0.0, tp3=0.0, atr=atr, score=7.0, rr=0.0,
+                regime="TREND", reasons=[sig["reason"], sig["trend"]],
+                stop_mult=TREND_STOP_ATR, trail_mult=TREND_TRAIL_ATR))
+            if ok:
+                opened.append(ex)
+        except Exception as e:
+            print(f"  [TREND] Executor [{ex.label}] error: {e}")
+    if not self.executors:
+        tg(f"{BOT_NAME} 📈 <b>TREND {d} — {key}</b> (no executor)\n"
+           f"Entry ~${price:.6g} | SL ${sl:.6g}\n<i>{sig['reason']}</i>")
+    self._record_signal({
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "symbol": key, "direction": d, "entry": price, "sl": sl, "tp": 0.0,
+        "atr": round(atr, 8), "score": 7.0, "ml_prob": None,
+        "outcome": None, "pnl_pct": None, "hold_min": None, "source": "TREND",
+    }, ex_symbol, opened)
+    for ex in opened:          # persist the DB link set by _record_signal
+        t = ex.active_trades.get(ex_symbol)
+        if t:
+            ex._persist(t)
+
+
 # Monkey-patch methods onto Scanner class
-Scanner._fire_quant    = _fire_quant
+Scanner._fire_quant      = _fire_quant
 Scanner._quant_scan_loop = _quant_scan_loop
+Scanner._trend_scan_loop = _trend_scan_loop
 
 
 if __name__ == "__main__":

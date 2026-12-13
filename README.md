@@ -1,129 +1,73 @@
-# Dragon Bot — Crypto Futures Signal Scanner v5.0
+# Dragon Bot — Bitget USDT-futures bot
 
-Scans top 400 coins by 24h volume. Fires Telegram alerts with exact ticker, leverage, size, entry, SL, TP1/2/3. Runs 24/7 on Railway.
+Runs on Railway (`python orderflow_scanner.py`), trades Bitget USDT-M perpetuals
+through `trade_executor.py`, reports to Telegram (one chat per account).
 
----
+## Strategies
 
-## Repo Structure
+| Strategy | Default | What it does |
+|---|---|---|
+| **TREND** | **live** | 4h breakout: close above the 40-bar high (below the 40-bar low) with the coin's 4h EMA50/EMA200 trend agreeing. Stop 3×ATR(4h); the stop then trails 5×ATR behind the best price. No fixed target, max hold 30 days. |
+| REVERSAL / CASCADE | paper | Order-flow exhaustion reversal (BTC 1h exhaustion + coin 5m RSI/volume/wick + order book + large trades). Signals are logged and scored, no orders. |
+| QUANT | off | 1h multi-indicator confluence. |
+
+### Why (backtests in `research/`)
+
+Bitget data Dec 2023 – Dec 2026, the 20 coins below, taker fees + slippage,
+funding where Bitget provides it, stop assumed first when a bar hits both:
+
+| | Trades | Avg / trade | Profit factor | Notes |
+|---|---|---|---|---|
+| TREND | 1,305 | **+0.15R** | 1.32 | positive in 2024, 2025, 2026; longs +0.20R, shorts +0.12R |
+| REVERSAL (replicable gates) | 1,510 / yr | −0.13R | 0.75 | ≈0R before costs; costs ~0.15R on ~1% stops |
+| QUANT | ~3,800 / yr | −0.02 to −0.09R | 0.84–0.95 | negative every year |
+| Random entries, TREND exits | 1,200 | 0.00R | 1.00 | control: the engine has no built-in bias |
+
+TREND portfolio (max 8 positions, compounding): 0.75% risk/trade → ~23%/yr,
+max drawdown ~26%; 1% → ~28%/yr, ~33%. Past results; expect worse live.
+The REVERSAL order-book and large-trade gates have no historical data, so they
+can't be backtested — that's what paper mode measures. Promote it with
+`REVERSAL_MODE=live` only if the daily summary shows a positive average R.
+
+## Environment variables
+
+| Variable | Default | |
+|---|---|---|
+| `BOT_MODE` | `LONG` | Which reversal side this process runs, and which positions it adopts after a restart |
+| `TREND_ENABLED` | `true` | |
+| `TREND_DIRECTIONS` | `BOT_MODE` | `LONG`, `SHORT` or `BOTH`. **With one Railway service, set `BOTH`** (shorts were 58% of TREND trades). With a LONG and a SHORT service on the same account, leave the default so they don't double-trade. |
+| `TREND_RISK_PCT` | `0.0075` | Risk per TREND trade, fraction of equity |
+| `TREND_N` / `TREND_STOP_ATR` / `TREND_TRAIL_ATR` | `40` / `3.0` / `5.0` | |
+| `TREND_LEVERAGE` | `5` | Margin only — risk is set by the stop distance |
+| `TREND_MAX_NOTIONAL_PCT` | `0.6` | Cap per position, fraction of equity |
+| `TREND_MAX_HOLD_H` | `720` | |
+| `MAX_OPEN_POSITIONS` | `8` | Whole account |
+| `REVERSAL_MODE` | `paper` | `off`, `paper` or `live` |
+| `QUANT_ENABLED` | `false` | |
+| `CASCADE_ENABLED` | `true` | Follows `REVERSAL_MODE` |
+| `DATA_DIR` | `/app/data` if it exists, else `/tmp` | **Mount a Railway volume at `/app/data`** or trade history, ML progress and open-trade trail state are lost on each deploy |
+| `BITGET_API_KEY[_N]`, `BITGET_SECRET_KEY[_N]`, `BITGET_PASSPHRASE[_N]`, `TELEGRAM_TOKEN[_N]`, `TELEGRAM_CHAT_ID[_N]`, `ACCOUNT_LABEL_N` | | One set per account |
+
+## Telegram
+
+- Trade opened / SL moved / trade closed per account.
+- Daily summary (00:00 UTC): realised win rate, average R and net P&L per
+  strategy (from Bitget position history, net of fees and funding), plus
+  paper results for REVERSAL/CASCADE.
+
+## Research and tests
 
 ```
-crypto_scanner_bot.py     ← Live bot — deploy this to Railway
-backtest_simulator.py     ← Run locally to validate on history
-requirements.txt          ← Pinned dependencies
-Procfile                  ← Tells Railway what to run
-railway.json              ← Railway build + restart config
-runtime.txt               ← Pins Python 3.11
-.gitignore                ← Keeps .env out of git
-README.md                 ← This file
+pip install ccxt pandas numpy requests
+python research/download.py      # ~20 min: 1y of 5m + 3y of 1h + funding, Bitget public API
+python research/bt_trend.py      # parameter grid, in-sample vs last-year out-of-sample
+python research/robust.py        # random-entry control, per-year/side, neighbours
+python research/port.py          # portfolio: CAGR / drawdown by risk and position cap
+python research/bt_reversal.py
+python research/bt_quant.py
+python tests/test_fixes.py && python tests/test_trend.py && python tests/test_recovered.py
 ```
 
-NEVER commit .env — it is in .gitignore by default.
+Tests use a fake Bitget client; they place no orders.
 
----
-
-## One-Time Local Setup
-
-1. Install deps:
-   pip install -r requirements.txt
-
-2. Create .env in same folder as the scripts:
-   TELEGRAM_TOKEN=your_bot_token
-   TELEGRAM_CHAT_ID=your_chat_id
-
-   Get token: Telegram -> @BotFather -> /newbot
-   Get chat ID: Telegram -> @userinfobot
-
-3. Set your account size in crypto_scanner_bot.py line ~59:
-   ACCOUNT_SIZE = 10000  <- your actual futures account in USD
-
-4. Test locally:
-   python crypto_scanner_bot.py
-
----
-
-## Backtesting (run locally, not on Railway)
-
-   python backtest_simulator.py
-
-Key config at top of backtest_simulator.py:
-   STARTING_WALLET = 500
-   LOOKBACK_DAYS   = 90
-   TOP_N_BACKTEST  = 30
-   SEND_SIGNALS    = False  <- set True to replay to Telegram
-
----
-
-## GitHub Setup
-
-If starting fresh:
-   git init
-   git add .
-   git commit -m "Volatility Harvester v5.0"
-   git branch -M main
-   git remote add origin https://github.com/YOUR_USERNAME/YOUR_REPO.git
-   git push -u origin main
-
-To push updates:
-   git add .
-   git commit -m "describe your change"
-   git push
-
-Required files at repo root:
-   crypto_scanner_bot.py, requirements.txt, Procfile,
-   railway.json, runtime.txt, .gitignore
-
----
-
-## Railway Deployment
-
-Step 1 — Connect repo:
-   1. Go to railway.app -> New Project
-   2. Deploy from GitHub repo -> select your repo
-   3. Railway auto-detects Procfile and railway.json
-
-Step 2 — Add environment variables (CRITICAL):
-   Railway dashboard -> your service -> Variables tab
-   Add:  TELEGRAM_TOKEN   = your_token
-         TELEGRAM_CHAT_ID = your_chat_id
-   Click Deploy
-
-Step 3 — Verify:
-   - Railway Logs tab -> scan cycles should appear
-   - Telegram -> startup message within 60 seconds
-   - Hourly heartbeat shows bot status + risk levels
-
----
-
-## Always-Online Setup
-
-Auto-restart: railway.json sets restart on failure (10 retries).
-Auto-redeploy: every git push triggers Railway redeploy (~60s).
-Monitoring: hourly Telegram heartbeat + Railway logs tab.
-
----
-
-## Signal Format (what you receive on Telegram)
-
-   1. TICKER    SOL/USDT  (SHORT)
-   2. LEVERAGE  5x  (ATR 3.76% / HIGH volatility)
-   3. SIZE      $2,214 notional · $443 margin · $150 risk
-   4. ENTRY     $85.00
-   5. SL        $90.76  (6.78% / 1.8xATR)
-   6. TPs       TP1 $81.16 -> 35%
-                TP2 $74.50 -> 45%  R/R 1.82x  [FVG midpoint]
-                TP3 $68.25 -> 20%  (runner)
-
----
-
-## Automated Risk Guards
-
-   Daily loss >5%       -> halt all signals 24h
-   Daily profit 5R      -> protect gains, stop signaling
-   Open risk >3%        -> skip new signals
-   30min before CPI/FOMC -> blackout, suppress signals
-
----
-
-## Disclaimer
-
-Signals only. Does not execute trades. Always use your own judgment.
+NEVER commit `.env`.
