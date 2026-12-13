@@ -96,6 +96,8 @@ CASCADE_ENABLED    = os.getenv("CASCADE_ENABLED", "true").lower() == "true"
 #   REVERSAL (replicable gates):  −0.13R/trade, ~zero edge before costs
 #   QUANT thread:                 −0.02 to −0.09R/trade, every year
 #   TREND 4h breakout + trail:    +0.15R/trade, positive every year, both sides
+# Dec 2021 – Dec 2026, 44 coins, trail widened 5 → 8 ATR: +0.25R/trade;
+#   ~flat in 2022 and 2025, strong in 2023/2024/2026 (research/bt_trend_5y.py)
 # So TREND trades live by default, REVERSAL/CASCADE run as paper (logged and
 # scored, no orders) until their live order-flow gates prove an edge in the
 # daily per-strategy stats, and QUANT is off.
@@ -105,7 +107,7 @@ TREND_ENABLED    = os.getenv("TREND_ENABLED", "true").lower() == "true"
 TREND_DIRECTIONS = os.getenv("TREND_DIRECTIONS", MODE).upper()     # LONG | SHORT | BOTH
 TREND_N          = int(os.getenv("TREND_N", "40"))          # Donchian lookback, 4h bars
 TREND_STOP_ATR   = float(os.getenv("TREND_STOP_ATR", "3.0"))  # initial stop, × ATR(4h)
-TREND_TRAIL_ATR  = float(os.getenv("TREND_TRAIL_ATR", "5.0")) # chandelier trail, × ATR(4h)
+TREND_TRAIL_ATR  = float(os.getenv("TREND_TRAIL_ATR", "8.0")) # chandelier trail, × ATR(4h)
 # TREND universe: the 20 reversal coins plus 24 liquid Bitget perps. The
 # strategy was tuned on the first 20 only; on the other 24 (never used for
 # tuning) it made +0.14R/trade over 1,480 trades — the same edge.

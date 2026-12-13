@@ -32,3 +32,4 @@ active_trades.json
 research/data/
 research/*.pkl
 research/*.csv
+research/data_early/

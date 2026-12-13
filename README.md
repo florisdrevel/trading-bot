@@ -7,7 +7,7 @@ through `trade_executor.py`, reports to Telegram (one chat per account).
 
 | Strategy | Default | What it does |
 |---|---|---|
-| **TREND** | **live** | 4h breakout: close above the 40-bar high (below the 40-bar low) with the coin's 4h EMA50/EMA200 trend agreeing. Stop 3×ATR(4h); the stop then trails 5×ATR behind the best price. No fixed target, max hold 30 days. Runs on 44 coins (`TREND_COINS`), up to 12 positions at 0.5% risk each. |
+| **TREND** | **live** | 4h breakout: close above the 40-bar high (below the 40-bar low) with the coin's 4h EMA50/EMA200 trend agreeing. Stop 3×ATR(4h); the stop then trails 8×ATR behind the best price. No fixed target, max hold 30 days. Runs on 44 coins (`TREND_COINS`), up to 12 positions at 0.5% risk each. |
 | REVERSAL / CASCADE | paper | Order-flow exhaustion reversal (BTC 1h exhaustion + coin 5m RSI/volume/wick + order book + large trades). Signals are logged and scored, no orders. |
 | QUANT | off | 1h multi-indicator confluence. |
 
@@ -28,7 +28,8 @@ On 24 other liquid perps that played no part in tuning, the same rules made
 **+0.14R over 1,480 trades (PF 1.30)** — the same edge, so it isn't curve-fitted
 to the original list. TREND now trades all 44 (`research/bt_universe.py`).
 
-TREND portfolio, compounding (risk per trade × max positions → CAGR / max drawdown):
+TREND portfolio Dec 2023 – Dec 2026, trail 5×ATR, realised P&L only (see the
+five-year, marked-to-market table below for the current settings):
 
 | | 8 × 0.75% (old) | 12 × 0.5% (default) | 12 × 0.75% | 16 × 0.75% |
 |---|---|---|---|---|
@@ -38,6 +39,31 @@ TREND portfolio, compounding (risk per trade × max positions → CAGR / max dra
 Return scales with total risk roughly one-for-one with drawdown; more, smaller
 positions give a slightly better ratio. Worst month at the default ≈ −13%.
 Past results; expect worse live.
+
+### Five years, including the 2022 bear market (`research/bt_trend_5y.py`)
+
+Dec 2021 – Dec 2026, hourly data back to late 2021 for ~20 of the coins. A
+wider trail (8×ATR instead of 5) roughly doubles the average trade, +0.24R vs
++0.11R, and is better in both 2022–23 and 2024–26, on both coin groups and
+both sides. Every nearby breakout length / initial stop is also positive.
+Adding to winners (pyramiding) and a BTC 200-day filter didn't help.
+
+Per trade by entry year (trail 8): 2022 −0.02R, 2023 +0.35R, 2024 +0.50R,
+2025 −0.02R, 2026 +0.35R. About one trade in three wins, so long losing
+streaks are normal; the top 5% of trades make all the profit.
+
+Portfolio, 12 positions, **marked to market hourly**:
+
+| Risk per trade | CAGR | Max drawdown | Worst month |
+|---|---|---|---|
+| 0.25% | ~25% | −26% | −9% |
+| **0.5% (default)** | **~46%** | **−45%** | −17% |
+| 0.75% | ~63% | −59% | −24% |
+| BTC buy-and-hold | ~0% | −68% | −37% |
+
+The worst drawdown at every risk level ran from Jun to Dec 2022 (post-Luna/FTX
+chop) and took until Nov 2023 to recover. That is the realistic bad case to
+size for.
 
 Daily momentum portfolios (`research/bt_daily.py`) were also tested: the only
 family that works is trend/momentum again (realistic Sharpe ~0.8, drawdowns
@@ -56,7 +82,7 @@ can't be backtested — that's what paper mode measures. Promote it with
 | `TREND_RISK_PCT` | `0.005` | Risk per TREND trade, fraction of equity |
 | `TREND_MAX_POSITIONS` | `12` | Whole account, checked when a TREND trade opens |
 | `TREND_COINS` | 44 coins | Comma-separated, e.g. `BTCUSDT,ETHUSDT`; default is `COINS` + 24 (see orderflow_scanner.py) |
-| `TREND_N` / `TREND_STOP_ATR` / `TREND_TRAIL_ATR` | `40` / `3.0` / `5.0` | |
+| `TREND_N` / `TREND_STOP_ATR` / `TREND_TRAIL_ATR` | `40` / `3.0` / `8.0` | |
 | `TREND_LEVERAGE` | `5` | Margin only — risk is set by the stop distance |
 | `TREND_MAX_NOTIONAL_PCT` | `0.6` | Cap per position, fraction of equity |
 | `TREND_MAX_HOLD_H` | `720` | |
@@ -83,6 +109,7 @@ python research/bt_trend.py      # parameter grid, in-sample vs last-year out-of
 python research/robust.py        # random-entry control, per-year/side, neighbours
 python research/port.py          # portfolio: CAGR / drawdown by risk and position cap
 python research/bt_universe.py   # TREND on 24 untuned coins + 44-coin portfolio grid
+python research/download_early.py && python research/bt_trend_5y.py   # Dec 2021 on: trail, N×k, risk dial
 python research/download_daily.py && python research/bt_daily.py   # daily portfolio strategies
 python research/bt_reversal.py
 python research/bt_quant.py
