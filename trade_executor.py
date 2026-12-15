@@ -113,6 +113,7 @@ SL_MULT            = 1.5
 TP1_MULT           = 1.5   # TP1 at 1.5x SL distance — raised from 1.0 (was 1:1, now 1.5:1)
 TP2_MULT           = 3.5
 TP3_MULT           = 5.0
+TAKER_FEE          = 0.0006 # Bitget USDT-M taker, used only for estimated P&L
 TP1_CLOSE_PCT      = 0.50   # close 50% at fixed TP1 (+1.6%)
 TP2_CLOSE_PCT      = 0.50   # runner: remaining 50% on trailing stop
 TP3_CLOSE_PCT      = 0.40
@@ -425,6 +426,17 @@ class BitgetClient:
         except Exception as e:
             print(f"  close_position error: {e}")
             return False
+
+    def get_position_history(self, symbol: str, start_ms: int) -> list:
+        """Closed-position records (realised pnl, fees, close price) since start_ms."""
+        data = self._request("GET", "/api/v2/mix/position/history-position",
+                             params={"productType": PRODUCT_TYPE,
+                                     "symbol": _bg_symbol(symbol),
+                                     "startTime": str(int(start_ms)),
+                                     "limit": "20"})
+        if isinstance(data, dict):
+            return data.get("list", []) or []
+        return data if isinstance(data, list) else []
 
     def get_order_fills(self, symbol: str, order_id: str) -> list:
         try:
@@ -1097,10 +1109,66 @@ class TradeExecutor:
         except Exception as e:
             print(f"  [EX] SL move failed: {e}")
 
+    def fetch_close_result(self, symbol: str, direction: str, opened_at: float,
+                           closed_after: float = None) -> Optional[dict]:
+        """Realised net P&L of the most recent closed position for symbol/side
+        opened at or after `opened_at` (unix seconds), from Bitget's position
+        history (includes fees and funding). None if unavailable."""
+        hold_side = "long" if direction == "LONG" else "short"
+        try:
+            rows = self.client.get_position_history(symbol, (opened_at - 120) * 1000)
+        except Exception as e:
+            print(f"  [EX] position history unavailable for {symbol}: {e}")
+            return None
+        rows = [r for r in rows
+                if str(r.get("holdSide", "")).lower() == hold_side
+                and float(r.get("ctime", 0) or 0) >= (opened_at - 120) * 1000
+                and (closed_after is None or
+                     float(r.get("utime", 0) or 0) >= (closed_after - 60) * 1000)]
+        if not rows:
+            return None
+        r = max(rows, key=lambda x: float(x.get("utime", 0) or 0))
+        try:
+            return {"net_pnl_usd": float(r.get("netProfit", 0) or 0),
+                    "exit": float(r.get("closeAvgPrice", 0) or 0),
+                    "source": "bitget_history"}
+        except (TypeError, ValueError):
+            return None
+
+    def _estimate_close_result(self, trade: ActiveTrade) -> dict:
+        """Fallback: mark price + taker fees on both sides; a TP1 partial is
+        counted at tp1."""
+        try:
+            px = self.client.get_price(trade.symbol)
+        except Exception:
+            px = 0.0
+        if px <= 0 or trade.entry_price <= 0:
+            return {"net_pnl_usd": 0.0, "exit": px, "source": "unknown"}
+        fees = 2 * TAKER_FEE * trade.entry_price * trade.size_total
+        if trade.tp1_hit and not trade.tp1_full_close and trade.tp1 > 0:
+            q1 = trade.size_tp1
+            gross = (self._calc_partial_pnl(trade, trade.tp1, q1)
+                     + self._calc_partial_pnl(trade, px, trade.size_total - q1))
+        else:
+            gross = self._calc_partial_pnl(trade, px, trade.size_total)
+        return {"net_pnl_usd": gross - fees, "exit": px, "source": "estimate"}
+
     def _handle_close(self, trade: ActiveTrade):
         print(f"  [EX] Position closed: {trade.symbol}")
         equity_now = self.client.get_total_equity()
-        total_pnl  = equity_now - trade.entry_equity
+        # This trade's realised net P&L. The old figure (equity now − equity at
+        # open) also counted every other position's gains and losses meanwhile.
+        # Recovered positions don't know their real open time, so search a wider
+        # window but require the close to be after we started tracking.
+        opened_at = (trade.open_time if trade.session != "RECOVERED"
+                     else time.time() - 7 * 86400)
+        result = self.fetch_close_result(trade.symbol, trade.direction, opened_at,
+                                         closed_after=trade.open_time)
+        if result is None:
+            result = self._estimate_close_result(trade)
+            print(f"  [EX] {trade.symbol} close P&L (estimate) — no Bitget position history")
+        total_pnl = result["net_pnl_usd"]
+        estimated = result["source"] != "bitget_history"
         self.tracker.record(total_pnl)
 
         hold_hours = (time.time() - trade.open_time) / 3600
@@ -1116,7 +1184,7 @@ class TradeExecutor:
         # It polls the signals DB and marks WIN/LOSS independently.
         print(f"  [ML] Trade closed: {trade.symbol} {outcome} {r_multiple:.2f}R")
 
-        self.tg(self._fmt_close(trade, equity_now, total_pnl))
+        self.tg(self._fmt_close(trade, equity_now, total_pnl, estimated))
         with self._lock:
             self.active_trades.pop(trade.symbol, None)
             self.open_symbols.discard(trade.symbol)
@@ -1181,7 +1249,8 @@ class TradeExecutor:
             f"<b>Wallet:</b> ${balance:.2f}  |  <i>{_now()}</i>"
         )
 
-    def _fmt_close(self, t: ActiveTrade, equity: float, total_pnl: float) -> str:
+    def _fmt_close(self, t: ActiveTrade, equity: float, total_pnl: float,
+                   estimated: bool = False) -> str:
         sign    = "+" if total_pnl >= 0 else ""
         emoji   = "🏆" if total_pnl > 0 else "🛑"
         outcome = "WIN" if total_pnl > 0 else "LOSS"
@@ -1191,7 +1260,8 @@ class TradeExecutor:
             f"{_BOT_NAME} · {self.label} {emoji} <b>TRADE CLOSED — {outcome}</b>\n"
             f"{t.symbol} {t.direction}\n\n"
             f"Entry:  {_fp(t.entry_price)}\n"
-            f"P&L:    <b>${sign}{total_pnl:.2f} ({sign}{pnl_pct:.2f}%)</b>\n"
+            f"P&L:    <b>${sign}{total_pnl:.2f}</b> ({sign}{pnl_pct:.2f}% of wallet)"
+            f"{' (estimate)' if estimated else ''}\n"
             f"Hold:   {hold_h:.1f}h\n\n"
             f"<b>💼 Wallet: ${equity:.2f}</b>\n"
             f"Today:  {self.tracker.wins}W / {self.tracker.losses}L  "
