@@ -1430,15 +1430,19 @@ class TradeExecutor:
         if px <= 0 or trade.entry_price <= 0:
             return {"entry": trade.entry_price, "exit": px, "net_pnl_usd": 0.0,
                     "fees_usd": 0.0, "pnl_pct": 0.0, "source": "unknown"}
-        gross = (px - trade.entry_price) / trade.entry_price
-        if trade.direction == "SHORT":
-            gross = -gross
-        net_pct = gross - 2 * TAKER_FEE
         notional = trade.entry_price * trade.size_total
+        fees = 2 * TAKER_FEE * notional
+        if trade.tp1_hit and not trade.tp1_full_close and trade.tp1 > 0:
+            # TP1's reduce-only limit closed part of the position at tp1.
+            q1 = trade.size_tp1
+            gross_usd = (self._calc_partial_pnl(trade, trade.tp1, q1)
+                         + self._calc_partial_pnl(trade, px, trade.size_total - q1))
+        else:
+            gross_usd = self._calc_partial_pnl(trade, px, trade.size_total)
+        net = gross_usd - fees
         return {"entry": trade.entry_price, "exit": px,
-                "net_pnl_usd": net_pct * notional,
-                "fees_usd": -2 * TAKER_FEE * notional,
-                "pnl_pct": net_pct, "source": "estimate"}
+                "net_pnl_usd": net, "fees_usd": -fees,
+                "pnl_pct": net / notional if notional > 0 else 0.0, "source": "estimate"}
 
     def _handle_close(self, trade: ActiveTrade):
         print(f"  [EX] Position closed: {trade.symbol}")
@@ -1457,6 +1461,7 @@ class TradeExecutor:
                                          closed_after=trade.open_time)
         if result is None:
             result = self._estimate_close_result(trade)
+            print(f"  [EX] {trade.symbol} close P&L (estimate) — no Bitget position history")
         # Realised net P&L of THIS trade. The old equity delta also counted
         # unrealised moves of every other open position.
         total_pnl = result["net_pnl_usd"]
@@ -1483,7 +1488,8 @@ class TradeExecutor:
         # It polls the signals DB and marks WIN/LOSS independently.
         print(f"  [ML] Trade closed: {trade.symbol} {outcome} {r_multiple:.2f}R")
 
-        self.tg(self._fmt_close(trade, equity_now, total_pnl))
+        self.tg(self._fmt_close(trade, equity_now, total_pnl,
+                                estimated=result.get("source") != "bitget_history"))
         with self._lock:
             self.active_trades.pop(trade.symbol, None)
             self.open_symbols.discard(trade.symbol)
@@ -1547,7 +1553,8 @@ class TradeExecutor:
             f"<b>Wallet:</b> ${balance:.2f}  |  <i>{_now()}</i>"
         )
 
-    def _fmt_close(self, t: ActiveTrade, equity: float, total_pnl: float) -> str:
+    def _fmt_close(self, t: ActiveTrade, equity: float, total_pnl: float,
+                   estimated: bool = False) -> str:
         sign    = "+" if total_pnl >= 0 else ""
         emoji   = "🏆" if total_pnl > 0 else "🛑"
         outcome = "WIN" if total_pnl > 0 else "LOSS"
@@ -1557,7 +1564,8 @@ class TradeExecutor:
             f"{_BOT_NAME} · {self.label} {emoji} <b>TRADE CLOSED — {outcome}</b>\n"
             f"{t.symbol} {t.direction}\n\n"
             f"Entry:  {_fp(t.entry_price)}\n"
-            f"P&L:    <b>${sign}{total_pnl:.2f} ({sign}{pnl_pct:.2f}%)</b>\n"
+            f"P&L:    <b>${sign}{total_pnl:.2f}</b> ({sign}{pnl_pct:.2f}% of wallet)"
+            f"{' (estimate)' if estimated else ''}\n"
             f"Hold:   {hold_h:.1f}h\n\n"
             f"<b>💼 Wallet: ${equity:.2f}</b>\n"
             f"Today:  {self.tracker.wins}W / {self.tracker.losses}L  "

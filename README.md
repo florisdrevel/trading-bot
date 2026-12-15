@@ -113,7 +113,7 @@ python research/download_early.py && python research/bt_trend_5y.py   # Dec 2021
 python research/download_daily.py && python research/bt_daily.py   # daily portfolio strategies
 python research/bt_reversal.py
 python research/bt_quant.py
-python tests/test_fixes.py && python tests/test_trend.py && python tests/test_recovered.py && python tests/test_caps.py
+python tests/test_fixes.py && python tests/test_trend.py && python tests/test_recovered.py && python tests/test_caps.py && python tests/test_pnl.py
 ```
 
 Tests use a fake Bitget client; they place no orders.
